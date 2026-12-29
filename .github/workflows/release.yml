@@ -40,13 +40,29 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Least privilege by default. A job that needs more says so itself: prepare
+# reads (contents: read), release publishes over OIDC (contents: read,
+# id-token: write), and github-release creates the GitHub Release
+# (contents: write and nothing else). smoke-published only checks out the
+# fixture and reads the public npm registry, so it takes this default.
+permissions:
+  contents: read
+
 jobs:
-  release:
+  # Install, build, and test live here, and this job has no id-token.
+  # The release job below publishes tarballs this job packed. It does not
+  # install this repository's dependencies. The scope of that split is the
+  # publish token only: the tarballs are still built in this job, where
+  # dependency install scripts run, so the split keeps those scripts away
+  # from the token and does not by itself guarantee the integrity of the
+  # built output.
+  prepare:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
+      contents: read
     outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      scanner_version: ${{ steps.kind.outputs.scanner_version }}
       # Exactly "true" or "false", written by the decision step, and only
       # after every condition in scripts/lib/release-kind.mjs held.
       #
@@ -89,16 +105,18 @@ jobs:
 
     - name: Checkout code
       uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      with:
+        persist-credentials: false
 
     - name: Setup pnpm
-      uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
     - name: Setup Node.js
-      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
-        node-version: 22.14.0
+        node-version: 22.23.4
+        check-latest: true
         cache: 'pnpm'
-        registry-url: 'https://registry.npmjs.org'
 
     # Runs before pnpm install on purpose: every mistake this catches is a
     # human mistake made at tag time -- a mistyped tag, a version left
@@ -206,6 +224,9 @@ jobs:
     - name: Build packages
       run: pnpm build
 
+    - name: Lint code
+      run: pnpm lint
+
     - name: Regenerate docs/RULES.md and check for drift
       run: node scripts/gen-rules-doc.cjs && git diff --exit-code docs/RULES.md
 
@@ -248,29 +269,63 @@ jobs:
       if: steps.kind.outputs.action_only == 'false'
       run: pnpm check:pack
 
-    # npm Trusted Publishing (OIDC): no NPM_TOKEN; auth via id-token: write +
-    # trusted publisher on each @vaultcompass/* package (workflow: release.yml).
-    # Requires npm CLI >= 11.5.1 (Node >= 22.14.0). Pin major 11 -- npm@12 needs newer Node.
-    - name: Upgrade npm for OIDC trusted publishing
-      if: steps.kind.outputs.action_only == 'false'
-      run: npm install -g npm@11
-
-    # Only @vaultcompass/* packages -- never vault-guard-vscode (Marketplace via vsce).
-    # Skip versions already on the registry so a failed mid-release can be re-run.
-    - name: Publish to npm
+    # pnpm pack rewrites workspace:* to a real range, the same rewrite
+    # publish used to do. Packages are packed and later published in
+    # dependency order. The VS Code extension is Marketplace-only and is
+    # not packed. An action-only tag packs nothing.
+    #
+    # "pnpm --dir", never "pnpm --filter": on pnpm 9, the version
+    # packageManager pins, "--filter ... pack" in this workspace exits 1
+    # with "Unknown option: 'recursive'". The destination is absolute
+    # because with --dir a relative one resolves under the package
+    # directory, not the repository root the upload step reads.
+    - name: Pack the publishable tarballs
       if: steps.kind.outputs.action_only == 'false'
       run: |
         set -euo pipefail
-        for dir in packages/core packages/telemetry packages/cli packages/mcp; do
-          name="$(node -p "require('./${dir}/package.json').name")"
-          ver="$(node -p "require('./${dir}/package.json').version")"
-          if [[ "$(npm view "${name}@${ver}" version 2>/dev/null || true)" == "${ver}" ]]; then
-            echo "Skip ${name}@${ver} (already on registry)"
-            continue
+        mkdir -p pack-out/core pack-out/telemetry pack-out/cli pack-out/mcp
+        pnpm --dir packages/core pack --pack-destination "${GITHUB_WORKSPACE}/pack-out/core"
+        pnpm --dir packages/telemetry pack --pack-destination "${GITHUB_WORKSPACE}/pack-out/telemetry"
+        pnpm --dir packages/cli pack --pack-destination "${GITHUB_WORKSPACE}/pack-out/cli"
+        pnpm --dir packages/mcp pack --pack-destination "${GITHUB_WORKSPACE}/pack-out/mcp"
+
+    # Each pack-out directory must hold exactly one tarball, and the
+    # package.json inside it must carry the name and version of the package
+    # it was packed from. A pack that silently produced nothing, or packed
+    # the wrong package, stops here, before anything leaves this job.
+    - name: Check the packed tarballs match their packages
+      if: steps.kind.outputs.action_only == 'false'
+      run: |
+        set -euo pipefail
+        for dir in core telemetry cli mcp; do
+          shopt -s nullglob
+          tarballs=(pack-out/"${dir}"/*.tgz)
+          shopt -u nullglob
+          if [[ "${#tarballs[@]}" -ne 1 ]]; then
+            echo "::error::pack-out/${dir} holds ${#tarballs[@]} tarballs, expected exactly one."
+            exit 1
           fi
-          echo "Publishing ${name}@${ver}"
-          pnpm --filter "${name}" publish --access public --no-git-checks
+          want="$(node -p "const p = require('./packages/${dir}/package.json'); p.name + '@' + p.version")"
+          got="$(tar -xzOf "${tarballs[0]}" package/package.json | node -p "const p = JSON.parse(require('fs').readFileSync(0, 'utf8')); p.name + '@' + p.version")"
+          if [[ "${got}" != "${want}" ]]; then
+            echo "::error::pack-out/${dir} holds ${got}, expected ${want} from packages/${dir}/package.json."
+            exit 1
+          fi
+          echo "pack-out/${dir}: ${got}"
         done
+
+    - name: Upload the packed tarballs
+      if: steps.kind.outputs.action_only == 'false'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: npm-pack
+        path: |
+          pack-out/core/*.tgz
+          pack-out/telemetry/*.tgz
+          pack-out/cli/*.tgz
+          pack-out/mcp/*.tgz
+        if-no-files-found: error
+        retention-days: 1
 
     - name: Resolve release tag
       id: meta
@@ -282,38 +337,127 @@ jobs:
           echo "tag=v$(node -p "require('./packages/cli/package.json').version")" >> "$GITHUB_OUTPUT"
         fi
 
-    # Two Release steps, one per release kind, rather than one step with a
-    # computed body. The body is the only difference between them, and it
-    # is the part that must not be wrong: "Published ... to npm" appears
-    # under exactly one condition, the same condition that let the publish
-    # step run at all, so an action-only release cannot announce a publish
-    # that did not happen.
-    - name: Create GitHub Release
-      if: steps.kind.outputs.action_only == 'false'
-      uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
-      with:
-        tag_name: ${{ steps.meta.outputs.tag }}
-        target_commitish: ${{ github.sha }}
-        generate_release_notes: true
-        body: |
-          Published `@vaultcompass/vault-guard`, `@vaultcompass/vault-guard-core`, `@vaultcompass/vault-guard-mcp`, and `@vaultcompass/vault-guard-telemetry` to npm (VS Code extension is Marketplace-only, not npm). See [CHANGELOG.md](https://github.com/vaultcompasshq/vault-guard/blob/main/CHANGELOG.md).
+  # Trusted publishing stays on this job only. It downloads the tarballs
+  # prepare packed and does not install this repository's dependencies.
+  # npm CLI >= 11.5.1 is required for OIDC; Node 22.14 does not ship it.
+  # Pin major 11: npm@12 needs a newer Node than this job runs.
+  #
+  # Nothing in this job writes to the repository, so it reads only. The
+  # GitHub Release is cut by github-release below, in a job of its own, so a
+  # failure there can be re-run without re-running this one. A re-run here
+  # does not fail at the publish, which skips a version already on the
+  # registry; it fails at the artifact download once the packed tarballs'
+  # one-day retention has passed.
+  release:
+    needs: prepare
+    runs-on: ubuntu-latest
+    # Approval gate for the publish. The environment is created in the
+    # repository settings and the npm trusted publisher is bound to it.
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      action_only: ${{ needs.prepare.outputs.action_only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
-    # The action-only body. It has to answer the question a reader of this
-    # Release page actually has -- "the tag moved, so what am I getting?"
-    # -- which is a scanner version that did not move with it.
-    - name: Create GitHub Release (action-only)
-      if: steps.kind.outputs.action_only == 'true'
-      uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
-      with:
-        tag_name: ${{ steps.meta.outputs.tag }}
-        target_commitish: ${{ github.sha }}
-        generate_release_notes: true
-        body: |
-          Action-only release. `${{ steps.meta.outputs.tag }}` moves the composite action; the scanner it installs stays at `${{ steps.kind.outputs.scanner_version }}`, which was already on npm before this tag.
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+          check-latest: true
+          registry-url: https://registry.npmjs.org
 
-          Nothing was published to npm by this release.
+      # Exact version (11.21.1, published 2026-10-15), so a new npm 11.x
+      # never runs with the OIDC token unreviewed. Bump it deliberately.
+      - name: Upgrade npm for OIDC trusted publishing
+        if: needs.prepare.outputs.action_only == 'false'
+        run: npm install -g npm@11.21.1
 
-          See CHANGELOG.md for what changed.
+      - name: Download the packed tarballs
+        if: needs.prepare.outputs.action_only == 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-pack
+          path: pack-out
+
+      # Only @vaultcompass/* packages. Never vault-guard-vscode (Marketplace
+      # via vsce). Skip a version already on the registry so a failed
+      # mid-release can be re-run. Core, then telemetry, then the CLI, then
+      # mcp: the same order the old publish loop used.
+      - name: Publish to npm
+        if: needs.prepare.outputs.action_only == 'false'
+        run: |
+          set -euo pipefail
+          publish_one() {
+            dir="$1"
+            pack_dir="$2"
+            name="$(node -p "require('./${dir}/package.json').name")"
+            ver="$(node -p "require('./${dir}/package.json').version")"
+            if [[ "$(npm view "${name}@${ver}" version 2>/dev/null || true)" == "${ver}" ]]; then
+              echo "Skip ${name}@${ver} (already on registry)"
+              return 0
+            fi
+            echo "Publishing ${name}@${ver}"
+            tarball="$(find "${pack_dir}" -name '*.tgz' -print)"
+            test -n "${tarball}"
+            # A leading ./ is always a local file spec to npm; a bare dir/file.tgz
+            # with one slash is read as the GitHub shorthand owner/repo.
+            npm publish "./${tarball}" --access public
+          }
+          publish_one packages/core pack-out/core
+          publish_one packages/telemetry pack-out/telemetry
+          publish_one packages/cli pack-out/cli
+          publish_one packages/mcp pack-out/mcp
+
+  # Cuts the GitHub Release once release has finished, on both kinds of
+  # release. It holds contents: write and nothing else: no id-token, no
+  # environment, no checkout and no install, since the release action
+  # works through the API and both bodies are written inline here. The
+  # classifier outputs come straight from prepare through needs, so the
+  # gates below read the same values the publish job did.
+  github-release:
+    needs: [prepare, release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Two Release steps, one per release kind, rather than one step with a
+      # computed body. The body is the only difference between them, and it
+      # is the part that must not be wrong: "Published ... to npm" appears
+      # under exactly one condition, the same condition that let the publish
+      # step run at all, so an action-only release cannot announce a publish
+      # that did not happen.
+      - name: Create GitHub Release
+        if: needs.prepare.outputs.action_only == 'false'
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          body: |
+            Published `@vaultcompass/vault-guard`, `@vaultcompass/vault-guard-core`, `@vaultcompass/vault-guard-mcp`, and `@vaultcompass/vault-guard-telemetry` to npm (VS Code extension is Marketplace-only, not npm). See [CHANGELOG.md](https://github.com/vaultcompasshq/vault-guard/blob/main/CHANGELOG.md).
+
+      # The action-only body. It has to answer the question a reader of this
+      # Release page actually has: the tag moved, so what am I getting? That
+      # answer is a scanner version that did not move with it.
+      - name: Create GitHub Release (action-only)
+        if: needs.prepare.outputs.action_only == 'true'
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          body: |
+            Action-only release. `${{ needs.prepare.outputs.tag }}` moves the composite action; the scanner it installs stays at `${{ needs.prepare.outputs.scanner_version }}`, which was already on npm before this tag.
+
+            Nothing was published to npm by this release.
+
+            See CHANGELOG.md for what changed.
 
   smoke-published:
     name: Smoke test published CLI
@@ -328,11 +472,14 @@ jobs:
     steps:
       - name: Checkout (fixture only)
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.x
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install published package and assert scan fails on fixture
@@ -348,17 +495,29 @@ jobs:
           echo "Smoke testing @vaultcompass/vault-guard@${VERSION}"
 
           FOUND=0
-          for i in $(seq 1 12); do
-            if [[ "$(npm view "@vaultcompass/vault-guard@${VERSION}" version 2>/dev/null)" == "${VERSION}" ]]; then
-              echo "Package visible on registry."
-              FOUND=1
-              break
+          # About 20 minutes (80 attempts, 15 seconds apart). The registry can
+          # serve the version metadata minutes before the tarball, and
+          # "npm install" fetches the tarball, so both must be ready. The CLI
+          # also depends on vault-guard-core and vault-guard-telemetry at this
+          # same version. Either can still be missing after the CLI tarball
+          # is visible, and installing then fails with ETARGET. That is what
+          # 1.13.3 hit, so both dependency views have to succeed first.
+          for i in $(seq 1 80); do
+            if [[ "$(npm view "@vaultcompass/vault-guard@${VERSION}" version 2>/dev/null)" == "${VERSION}" ]] \
+              && [[ "$(npm view "@vaultcompass/vault-guard-core@${VERSION}" version 2>/dev/null)" == "${VERSION}" ]] \
+              && [[ "$(npm view "@vaultcompass/vault-guard-telemetry@${VERSION}" version 2>/dev/null)" == "${VERSION}" ]]; then
+              TARBALL="$(npm view "@vaultcompass/vault-guard@${VERSION}" dist.tarball 2>/dev/null || true)"
+              if [[ -n "${TARBALL}" ]] && curl -sfI -o /dev/null "${TARBALL}"; then
+                echo "Package, dependencies, and tarball visible on registry."
+                FOUND=1
+                break
+              fi
             fi
-            echo "Waiting for npm registry (attempt ${i}/12)…"
-            sleep 10
+            echo "Waiting for npm registry, dependencies, and tarball (attempt ${i}/80)..."
+            sleep 15
           done
           if [[ "${FOUND}" -ne 1 ]]; then
-            echo "::error::Timed out waiting for @vaultcompass/vault-guard@${VERSION} on the npm registry."
+            echo "::error::Timed out after about 20 minutes waiting for @vaultcompass/vault-guard@${VERSION}, @vaultcompass/vault-guard-core@${VERSION}, @vaultcompass/vault-guard-telemetry@${VERSION}, and the CLI tarball on the npm registry."
             exit 1
           fi
 

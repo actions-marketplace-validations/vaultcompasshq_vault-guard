@@ -1,5 +1,132 @@
 # @vaultcompass/vault-guard-core
 
+## 1.9.1
+
+### Patch Changes
+
+- 530a4e7: **A directory or pull-request run that cannot vouch for every file now exits 2
+  instead of 0. This can turn a previously green run red.**
+  
+  Until now only `scan --staged` failed closed. A directory scan (and the Action's
+  pull-request mode) exited 0 and printed "No secrets found" over a file it could
+  not read, a file whose scan exceeded the per-file budget (5000 ms), or a named
+  target that did not exist among several (`check a.ts missing.ts`). All of these
+  now exit 2, in every output format (text, JSON, SARIF), and the message on
+  stderr names the file and the reason. For a file found by a directory or
+  pull-request scan it also gives the exact exclude to add (an entry containing a
+  question mark says the question mark matches any single character); for a file
+  named explicitly on the command line it says to check the path or stop passing
+  it. In JSON the same facts are in `run.unscannable` (file, kind, exclude when
+  there is one). In pull-request mode a tracked file that cannot be examined on
+  disk is included.
+  
+  **Files are scanned whole up to 32 MiB.** The limit is the same one `--staged`
+  already applied to a blob, now judged on the raw blob size. A file above it is
+  not scanned; it makes the run exit 2 with the exclude to add, unless the config
+  already declares it. For library users, `scanTextFileAsync` and
+  `scanTextFileSync` in core now throw above 32 MiB instead of partly scanning, and
+  their `maxLineUtf16Units` option is gone.
+  
+  If a file is meant to be skipped, say so in the config. Add it to
+  `ignore.paths` in `.vault-guard.json`, written relative to the scanned
+  directory and anchored with a leading slash. The message prints the entry as a
+  JSON string, ready to paste, for example:
+  
+  ```json
+  { "ignore": { "paths": ["/data/large-export.json"] } }
+  ```
+  
+  On a pull-request run the config is read from the base ref, so land the entry
+  there first; a pull request that adds its own exclude only proposes it. A file
+  excluded this way is never opened, the run exits on the findings alone, and the
+  number is reported (`run.config_ignored_files` in JSON and SARIF, an `Excluded by
+  config ignore: N` line in text). Binary-extension skips are now counted too
+  (`run.binary_files_skipped`), as is the walk's type filter on a plain directory
+  run (`run.type_filtered_files`).
+  
+  **PEM private key detection is broader.** The check that a `-----BEGIN ...
+  PRIVATE KEY-----` header is followed by key material now judges the text between
+  the header and its END marker, and recognises keys pasted commented out,
+  quoted and concatenated across lines, as a YAML or TOML list, flattened onto one
+  line, with markup or escaped line breaks, and behind long armor headers. This
+  also fixes a regression introduced in 1.9.0 for Python bytes literals. Prose and
+  public keys beside a mention of the header are still not reported.
+  
+  Also: the CLI's internal `scanFileListAsync` (not exported from any package
+  index) no longer defaults its context root to the process
+  working directory; a short `dckr_pat_` example value in API reference docs is no
+  longer reported by the generic secret rule; the Action's install and audit text
+  checks are judged per line; docs/INVARIANTS.md corrected where an audit found
+  its claims false or stale.
+  
+  Also in this release: SARIF from an incomplete run marks its invocation
+  `executionSuccessful: false` and lists each unscanned file as an error-level
+  notification; the MCP `scan_workspace` tool carries `unscannable_files` and
+  `unscannable` into the JSON document it returns, and `unscannable_files` plus
+  one notification per file into the SARIF; a staged blob over
+  32 MiB is reported with the same too-large message and exclude as a file on
+  disk; the init scaffold's SARIF
+  upload step is skipped on exit 2.
+
+## 1.9.0
+
+### Minor Changes
+
+- 9723419: **Ways the scanner reported clean over things it had not properly checked are closed.**
+  This is a minor release because each fix moves a result in the fail-closed
+  direction. The telemetry package has no change of its own; it is in the fixed
+  version group and is bumped with the others by that group, not by this file.
+  
+  **Example keys in docs will now be flagged.** Vendor-anchored rules (Anthropic,
+  OpenAI, Stripe, AWS, GitHub, Slack and the rest) are no longer downgraded to
+  `low` in markdown files or `docs/`, `doc/` and `website/` directories. A live
+  key pasted into `CLAUDE.md`, `AGENTS.md` or a docs page now blocks, and so does
+  a documentation example shaped like a real vendor key. Write examples with the
+  documented placeholder words (`EXAMPLE`, `test`) or in a shape that does not
+  match a vendor rule. A PEM private key (`ssh-private-key`) is likewise no longer
+  downgraded on documentation or markdown paths; it is still downgraded under
+  test, fixture and locale paths. The rule counts a header as a key only when a
+  following line is at least 40 characters of mixed-case base64 holding a digit,
+  `+` or `/`, so prose that merely names the header is not reported as a key
+  (interior whitespace is no longer stripped when making that decision). Generic low-precision patterns (password
+  and generic key assignments, connection strings, JWTs) are still downgraded in
+  docs.
+  
+  - **Path context is judged relative to a root, never on the absolute path.**
+    A checkout under a directory named `docs`, `doc`, `website`, `examples`,
+    `fixtures`, `tests` or anything ending in `test` (`/srv/work/docs/docs`,
+    `/tmp/loadtest/repo`) used to downgrade PEM private keys and other
+    low-precision findings to `low` and exit 0 when the scan target was absolute,
+    the scan ran from an ancestor directory, the target was a file, or the run was
+    `--staged`. The root is now the git work tree containing the target, or the
+    target directory itself when there is no work tree (its parent for a file
+    target). Directories above that root no longer count; directories between it
+    and the file still do. Library callers pass the new `pathRoot` option to
+    `SecretScanner.scan`, `SecretScanner.scanContent`, `scanTextFileAsync` and
+    `applyPathAwareSeverity`.
+  - **UTF-16 files with a byte order mark are now scanned as text.** A key in a
+    UTF-16LE or UTF-16BE file (PowerShell 5 redirection writes UTF-16LE with a BOM)
+    was read as garbage and passed silently in every mode. A UTF-8 BOM is stripped.
+    BOM-less UTF-16 is still not detected.
+  - **`--staged` no longer skips a blob because it contains a NUL byte.** A staged
+    `.ts` file with a key and one NUL byte printed "No secrets found" and exited 0.
+    Such blobs are now scanned as text, as directory mode already did. Only the
+    binary extensions are skipped.
+  - **Exit 1 means findings only.** An invalid `.vault-guard.json`, an invalid
+    `--fail-on`, an unknown `--format`, `--staged` outside a git repository, a
+    Commander usage error (an unknown option or command, a missing required
+    option) and an unexpected fatal error now exit 2 instead of 1. `--help`,
+    `-h`, `help` and `--version` still exit 0. `init` with an unknown `--manager`
+    value still exits 1; it is not a scan verdict and was left alone.
+  - **JSON file paths use forward slashes on Windows too.** The `file` field
+    carried the platform separator (`src\a.ts`) on Windows; it is now `src/a.ts`
+    on every OS, matching SARIF uris. Consumers that matched the backslash form
+    on Windows need to expect forward slashes.
+  - **`fix` judges path context the same way `scan` does.**
+  - **README states exit 2 correctly.** JSON and SARIF documents are written when
+    a staged scan ran but some files went unexamined (with
+    `run.unscannable_files`), and not written when the run stopped before the scan.
+
 ## 1.7.0
 
 ### Minor Changes

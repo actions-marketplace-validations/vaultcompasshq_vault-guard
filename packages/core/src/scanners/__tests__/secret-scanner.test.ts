@@ -356,6 +356,240 @@ describe('SecretScanner', () => {
   });
 
   // ---------------------------------------------------------------------------
+  // The postgres and mysql URL match ends at the first URL delimiter
+  // ---------------------------------------------------------------------------
+
+  describe('postgres and mysql URL capture ends at a delimiter', () => {
+    const PG = 'postgres://appuser:Xj8kP2mQ9zRv@db.prod.acme-corp.net:5432/orders';
+    const MY = 'mysql://appuser:Xj8kP2mQ9zRv@db.prod.acme-corp.net:3306/orders';
+
+    function dsnTypes(line: string): string[] {
+      fs.writeFileSync(testFilePath, line);
+      return scanner
+        .scan(testFilePath)
+        .filter(m => ['postgresql-url', 'mysql-url'].includes(m.type))
+        .map(m => m.type);
+    }
+
+    it('reports a URL followed by a JSON sibling holding a standard marker', () => {
+      expect(dsnTypes(`{"db":"${PG}","docs":"https://example.com/setup"}`)).toEqual(['postgresql-url']);
+    });
+
+    it('reports a mysql URL followed by a JSON sibling holding a standard marker', () => {
+      expect(dsnTypes(`{"db":"${MY}","owner":"placeholder-team"}`)).toEqual(['mysql-url']);
+    });
+
+    it('reports a URL followed by a semicolon-joined env entry holding a standard marker', () => {
+      expect(dsnTypes(`DATABASE_URL=${PG};LEGACY=dummy`)).toEqual(['postgresql-url']);
+    });
+
+    it('still reports the control lines (no marker after the URL)', () => {
+      expect(dsnTypes(`{"db":"${PG}","note":"rotate quarterly"}`)).toEqual(['postgresql-url']);
+      expect(dsnTypes(`{"db":"${PG}","testing":true}`)).toEqual(['postgresql-url']);
+    });
+
+    it.each(['"', "'", '`', ',', ';', '}', ']', ')', '<', '>', '|', '\\', ' '])(
+      'ends the URL at %j so a standard marker after it cannot skip the URL',
+      delimiter => {
+        expect(dsnTypes(`x=${PG}${delimiter}dummy`)).toEqual(['postgresql-url']);
+      },
+    );
+
+    it('ends the URL at an escaped newline (backslash n) between two lines of a string', () => {
+      expect(dsnTypes(`"${PG}\\ndummy"`)).toEqual(['postgresql-url']);
+    });
+
+    it('still reports a URL whose path is only a slash before a closing quote', () => {
+      expect(dsnTypes(`const u = "postgres://appuser:Xj8kP2mQ9zRv@db.prod.acme-corp.net/";`)).toEqual([
+        'postgresql-url',
+      ]);
+    });
+
+    it.each([
+      ['user', 'postgres://dummy:Xj8kP2mQ9zRv@db.prod.acme-corp.net:5432/orders'],
+      ['password', 'postgres://appuser:Xj8kChangeme9zRv@db.prod.acme-corp.net:5432/orders'],
+      ['host', 'postgres://appuser:Xj8kP2mQ9zRv@db.example.acme-corp.net:5432/orders'],
+      ['database', 'postgres://appuser:Xj8kP2mQ9zRv@db.prod.acme-corp.net:5432/orders_example'],
+      ['query', 'postgres://appuser:Xj8kP2mQ9zRv@db.prod.acme-corp.net:5432/orders?note=placeholder'],
+      ['mysql database', 'mysql://appuser:Xj8kP2mQ9zRv@db.prod.acme-corp.net:3306/dummy_orders'],
+    ])('still skips a URL with a standard marker inside its %s', (_part, url) => {
+      expect(dsnTypes(`{"db":"${url}","other":true}`)).toEqual([]);
+    });
+
+    it('cuts a query string at a comma or semicolon but still reports the credential before the cut', () => {
+      expect(dsnTypes(`${PG}?a=1;b=2,c=3`)).toEqual(['postgresql-url']);
+    });
+
+    it.each(['"', "'", '`', ',', ';', '}', ']', ')', '<', '>', '|', '\\', ' '])(
+      'ends a mysql URL at %j so a standard marker after it cannot skip the URL',
+      delimiter => {
+        expect(dsnTypes(`x=${MY}${delimiter}dummy`)).toEqual(['mysql-url']);
+      },
+    );
+  });
+
+  // ---------------------------------------------------------------------------
+  // The connection-string match cannot begin before the credential's own scheme
+  // ---------------------------------------------------------------------------
+
+  describe('connection-string match starts at the URL that holds the credential', () => {
+    const PW = 'Xj8kP2mQ9zRv';
+    const PG = `postgres://appuser:${PW}@db.prod.acme-corp.net:5432/orders`;
+    const MY = `mysql://appuser:${PW}@db.prod.acme-corp.net:3306/orders`;
+    const MO = `mongodb://appuser:${PW}@db.prod.acme-corp.net:27017`;
+    const RE = `redis://default:${PW}@cache.prod.acme-corp.net:6379`;
+
+    function dsnTypes(line: string): string[] {
+      fs.writeFileSync(testFilePath, line);
+      return scanner
+        .scan(testFilePath)
+        .filter(m => ['postgresql-url', 'mysql-url', 'mongodb-url', 'redis-url'].includes(m.type))
+        .map(m => m.type);
+    }
+
+    it.each([
+      ['postgresql-url', 'env', PG, `DEV=postgres://example;PROD=${PG}`],
+      ['postgresql-url', 'Markdown pair', PG, `See [dev](postgres://example),[prod](${PG})`],
+      ['mysql-url', 'env', MY, `DEV=mysql://dev_placeholder;PROD=${MY}`],
+      ['mysql-url', 'Markdown pair', MY, `See [dev](mysql://example),[prod](${MY})`],
+      ['mongodb-url', 'env', MO, `DEV=mongodb://example,PROD=${MO}`],
+      ['mongodb-url', 'Markdown pair', MO, `See [dev](mongodb://example),[prod](${MO})`],
+      ['redis-url', 'env', RE, `DEV=redis://example;PROD=${RE}`],
+      ['redis-url', 'Markdown pair', RE, `See [dev](redis://example),[prod](${RE})`],
+      ['postgresql-url', 'comma list', PG, `DATABASE_URLS=postgres://localhost,${PG}`],
+    ])(
+      'reports a %s after a host-only credential-less URL earlier on the line (%s), matched from its own scheme',
+      (type, _shape, url, line) => {
+        fs.writeFileSync(testFilePath, line);
+        const found = scanner.scan(testFilePath).filter(m => m.type === type);
+        expect(found).toHaveLength(1);
+        expect(found[0].column).toBe(line.indexOf(url));
+      },
+    );
+
+    it.each([
+      ['postgresql-url', `{"a":"postgres://admin:Xj8kP2mQ9zRv","owner":"dba@db.prod.acme-corp.net:5432/orders"}`],
+      ['mysql-url', `{"a":"mysql://admin:Xj8kP2mQ9zRv","owner":"dba@db.prod.acme-corp.net:3306/orders"}`],
+      ['mongodb-url', `{"a":"mongodb://admin:Xj8kP2mQ9zRv","owner":"dba@db.prod.acme-corp.net:27017"}`],
+      ['redis-url', `{"a":"redis://admin:Xj8kP2mQ9zRv","owner":"dba@cache.prod.acme-corp.net:6379"}`],
+    ])('ends a %s password at a double quote, so it is not joined to an at sign in a later value', (_type, line) => {
+      expect(dsnTypes(line)).toEqual([]);
+    });
+
+    it.each([
+      ['postgresql-url', 'JSON', `{"local":"postgres://localhost/example","db":"${PG}"}`],
+      ['postgresql-url', 'env', `DEV=postgres://localhost/dev_dummy;PROD=${PG}`],
+      ['mysql-url', 'JSON', `{"docs":"see mysql://dev_placeholder","db":"${MY}"}`],
+      ['mysql-url', 'env', `DEV=mysql://localhost/dev_dummy;PROD=${MY}`],
+      ['mongodb-url', 'JSON', `{"local":"mongodb://localhost/example","prod":"${MO}"}`],
+      ['mongodb-url', 'env', `DEV=mongodb://localhost/dev_dummy;PROD=${MO}`],
+      ['redis-url', 'JSON', `{"local":"redis://localhost:6379/example","prod":"${RE}"}`],
+      ['redis-url', 'env', `DEV=redis://localhost:6379/dev_dummy;PROD=${RE}`],
+      ['postgresql-url', 'env, with a port', `DEV=postgres://localhost:5432/dev_dummy;PROD=${PG}`],
+      ['mysql-url', 'env, with a port', `DEV=mysql://localhost:3306/dev_dummy;PROD=${MY}`],
+      ['mongodb-url', 'env, with a port', `DEV=mongodb://localhost:27017/dev_dummy;PROD=${MO}`],
+      ['redis-url', 'env, without a port', `DEV=redis://localhost/dev_dummy;PROD=${RE}`],
+    ])(
+      'reports a %s after a credential-less URL with a standard marker earlier on the line (%s)',
+      (type, _shape, line) => {
+        expect(dsnTypes(line)).toEqual([type]);
+      },
+    );
+
+    it.each([
+      ['postgresql-url', 'slash', `postgres://appuser:Xj8k/P2mQ9zRv@db.prod.acme-corp.net:5432/orders`],
+      ['postgresql-url', 'colon', `postgres://appuser:Xj8k:P2mQ9zRv@db.prod.acme-corp.net:5432/orders`],
+      ['postgresql-url', 'bracket', `postgres://appuser:Xj8k]P2mQ9zRv@db.prod.acme-corp.net:5432/orders`],
+      ['postgresql-url', 'at-sign', `postgres://appuser:Xj8k@P2mQ9zRv@db.prod.acme-corp.net:5432/orders`],
+      ['mysql-url', 'slash', `mysql://appuser:Xj8k/P2mQ9zRv@db.prod.acme-corp.net:3306/orders`],
+      ['mysql-url', 'colon', `mysql://appuser:Xj8k:P2mQ9zRv@db.prod.acme-corp.net:3306/orders`],
+      ['mysql-url', 'bracket', `mysql://appuser:Xj8k]P2mQ9zRv@db.prod.acme-corp.net:3306/orders`],
+      ['mysql-url', 'at-sign', `mysql://appuser:Xj8k@P2mQ9zRv@db.prod.acme-corp.net:3306/orders`],
+      ['mongodb-url', 'slash', `mongodb://appuser:Xj8k/P2mQ9zRv@db.prod.acme-corp.net:27017`],
+      ['mongodb-url', 'colon', `mongodb://appuser:Xj8k:P2mQ9zRv@db.prod.acme-corp.net:27017`],
+      ['mongodb-url', 'bracket', `mongodb://appuser:Xj8k]P2mQ9zRv@db.prod.acme-corp.net:27017`],
+      ['mongodb-url', 'at-sign', `mongodb://appuser:Xj8k@P2mQ9zRv@db.prod.acme-corp.net:27017`],
+      ['redis-url', 'slash', `redis://default:Xj8k/P2mQ9zRv@cache.prod.acme-corp.net:6379`],
+      ['redis-url', 'colon', `redis://default:Xj8k:P2mQ9zRv@cache.prod.acme-corp.net:6379`],
+      ['redis-url', 'bracket', `redis://default:Xj8k]P2mQ9zRv@cache.prod.acme-corp.net:6379`],
+      ['redis-url', 'at-sign', `redis://default:Xj8k@P2mQ9zRv@cache.prod.acme-corp.net:6379`],
+    ])('still reports a %s whose password holds a raw %s', (type, _char, url) => {
+      expect(dsnTypes(`{"db":"${url}"}`)).toEqual([type]);
+    });
+
+    it.each([
+      ['postgresql-url', `postgres://appuser:Xj8k:/P2m/Q9z:Rv@db.prod.acme-corp.net:5432/orders`],
+      ['mysql-url', `mysql://appuser:Xj8k:/P2m/Q9z:Rv@db.prod.acme-corp.net:3306/orders`],
+      ['mongodb-url', `mongodb://appuser:Xj8k:/P2m/Q9z:Rv@db.prod.acme-corp.net:27017`],
+      ['redis-url', `redis://default:Xj8k:/P2m/Q9z:Rv@cache.prod.acme-corp.net:6379`],
+    ])('still reports a %s whose password holds a colon and slashes that do not spell the scheme separator', (type, url) => {
+      expect(dsnTypes(`DATABASE_URL=${url}`)).toEqual([type]);
+    });
+
+    // A single quote is a sub-delim in RFC 3986 userinfo, so a correctly
+    // written DSN may carry one unencoded in its password.
+    it.each([
+      ['postgresql-url', `postgres://appuser:Xj8kP2m'Q9zRv@db.prod.acme-corp.net:5432/orders`],
+      ['mysql-url', `mysql://appuser:Xj8kP2m'Q9zRv@db.prod.acme-corp.net:3306/orders`],
+      ['mongodb-url', `mongodb://appuser:Xj8kP2m'Q9zRv@db.prod.acme-corp.net:27017`],
+      ['redis-url', `redis://default:Xj8kP2m'Q9zRv@cache.prod.acme-corp.net:6379`],
+    ])('reports a %s whose password holds a single quote', (type, url) => {
+      expect(dsnTypes(`DATABASE_URL=${url}`)).toEqual([type]);
+      expect(dsnTypes(`{"db":"${url}"}`)).toEqual([type]);
+    });
+
+    it('reports a postgres DSN whose password holds both a slash and a single quote', () => {
+      expect(dsnTypes(`DATABASE_URL=postgres://appuser:Xj8k/P2m'Q9zRv@db.prod.acme-corp.net:5432/orders`)).toEqual([
+        'postgresql-url',
+      ]);
+    });
+
+    it.each([
+      ['postgresql-url', `{'a':'postgres://svc','b':'Xj8kP2mQ9zRv@db.prod.acme-corp.net:5432/orders'}`],
+      ['mysql-url', `{'a':'mysql://svc','b':'Xj8kP2mQ9zRv@db.prod.acme-corp.net:3306/orders'}`],
+      ['mongodb-url', `{'a':'mongodb://svc','b':'Xj8kP2mQ9zRv@db.prod.acme-corp.net:27017'}`],
+      ['redis-url', `{'a':'redis://svc','b':'Xj8kP2mQ9zRv@cache.prod.acme-corp.net:6379'}`],
+    ])('ends a %s user part at a single quote, so a later single-quoted value is not read as its password', (_type, line) => {
+      expect(dsnTypes(line)).toEqual([]);
+    });
+
+    it.each([
+      ['postgresql-url', `POSTGRES://appuser:${PW}@db.prod.acme-corp.net:5432/orders`],
+      ['postgresql-url', `PostgreSQL://appuser:${PW}@db.prod.acme-corp.net:5432/orders`],
+      ['mysql-url', `MYSQL://appuser:${PW}@db.prod.acme-corp.net:3306/orders`],
+      ['mongodb-url', `MongoDB+SRV://appuser:${PW}@cluster0.acme-corp.net`],
+      ['redis-url', `REDIS://default:${PW}@cache.prod.acme-corp.net:6379`],
+    ])('reports a %s whose scheme is not lower case (%s)', (type, url) => {
+      expect(dsnTypes(`DATABASE_URL=${url}`)).toEqual([type]);
+    });
+
+    it('still skips a DSN with an upper-case scheme and a standard marker in it', () => {
+      expect(dsnTypes(`DATABASE_URL=POSTGRES://appuser:${PW}@db.example.acme-corp.net:5432/orders`)).toEqual([]);
+    });
+
+    it.each([
+      ['env', `REDIS_URL=redis://default:${PW}@cache.prod.acme-corp.net`],
+      ['rediss env', `REDIS_URL=rediss://default:${PW}@cache.prod.acme-corp.net`],
+      ['a database path', `REDIS_URL=redis://default:${PW}@cache.prod.acme-corp.net/0`],
+      ['JSON', `{"cache":"redis://default:${PW}@cache.prod.acme-corp.net"}`],
+    ])('reports a redis-url without a port (%s)', (_shape, line) => {
+      expect(dsnTypes(line)).toEqual(['redis-url']);
+    });
+
+    it.each(['"', "'", '`', ',', ';', '}', ']', ')', '<', '>', '|', '\\'])(
+      'ends a redis host without a port at %j, so a standard marker after it cannot skip the URL',
+      delimiter => {
+        expect(dsnTypes(`x=redis://default:${PW}@cache.prod.acme-corp.net${delimiter}example`)).toEqual(['redis-url']);
+      },
+    );
+
+    it('still skips a redis URL without a port on a local or bare host', () => {
+      expect(dsnTypes(`REDIS_URL=redis://default:${PW}@localhost`)).toEqual([]);
+      expect(dsnTypes(`REDIS_URL=redis://default:${PW}@cache`)).toEqual([]);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
   // Sample JWT suppression (the ubiquitous jwt.io "John Doe" token)
   // ---------------------------------------------------------------------------
 
@@ -690,6 +924,41 @@ describe('SecretScanner', () => {
       })();
       const fromContent = scanner.scanContent(text);
       expect(fromContent.map(m => m.type)).toEqual(fromFile.map(m => m.type));
+    });
+  });
+
+  describe('placeholder skip count', () => {
+    const password = synthetic('Xj8kP2mQ', '9zRv');
+    const url = (host: string): string =>
+      synthetic('postgres://svc_app:', password, '@', host, ':5432/main');
+
+    it('counts a marker inside the host and keeps the value out of the tally', () => {
+      const skips = { count: 0, lines: [] as number[] };
+      const matches = scanner.scanContent(`const url = "${url('db.internal.example.com')}";\n`, {
+        placeholderSkips: skips,
+      });
+      expect(matches).toHaveLength(0);
+      expect(skips.count).toBe(1);
+      expect(skips.lines).toEqual([1]);
+      expect(JSON.stringify(skips).includes(password)).toBe(false);
+    });
+
+    it('counts a reserved host that carries no marker', () => {
+      const skips = { count: 0, lines: [] as number[] };
+      const matches = scanner.scanContent(`const url = "${url('localhost')}";\n`, {
+        placeholderSkips: skips,
+      });
+      expect(matches).toHaveLength(0);
+      expect(skips.count).toBe(1);
+    });
+
+    it('does not count a remote host with no marker, and still reports it', () => {
+      const skips = { count: 0, lines: [] as number[] };
+      const matches = scanner.scanContent(`const url = "${url('db.prod.acme-corp.com')}";\n`, {
+        placeholderSkips: skips,
+      });
+      expect(matches.some(m => m.type === 'postgresql-url')).toBe(true);
+      expect(skips.count).toBe(0);
     });
   });
 });

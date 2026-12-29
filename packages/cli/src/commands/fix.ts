@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { SecretScanner } from '@vaultcompass/vault-guard-core';
 import chalk from 'chalk';
+import { resolveContextRoot } from '../utils/scan-utils';
 
 export async function fixCommand(files: string[]): Promise<number> {
   console.log(chalk.blue.bold('🔧 Secret Remediation Guide\n'));
@@ -17,14 +18,16 @@ export async function fixCommand(files: string[]): Promise<number> {
   const scanner = new SecretScanner();
   let filesWithSecrets = 0;
   let totalSecrets = 0;
+  let notFound = 0;
 
   for (const file of files) {
     if (!fs.existsSync(file)) {
       console.error(chalk.red('❌ Error:'), chalk.white(`File not found: ${file}\n`));
+      notFound++;
       continue;
     }
 
-    const matches = scanner.scan(file);
+    const matches = scanner.scan(file, { pathRoot: resolveContextRoot(file) });
     if (matches.length === 0) {
       console.log(chalk.green('✅'), chalk.white(`${file}: No secrets found`));
       continue;
@@ -51,12 +54,28 @@ export async function fixCommand(files: string[]): Promise<number> {
   }
 
   if (filesWithSecrets === 0) {
-    console.log(chalk.green.bold('✅ All files clean!\n'));
+    // A path that does not exist was not looked at, so "all files clean"
+    // would be a claim about a file nobody read (audit 2026-12-09, item 4c).
+    // The exit status is unchanged in this patch; only the wording is.
+    if (notFound === files.length) {
+      console.log(chalk.yellow(`⚠️  Nothing was checked: ${notFound === 1 ? 'the file named was not found' : 'none of the files named were found'}.\n`));
+    } else if (notFound > 0) {
+      console.log(
+        chalk.yellow(
+          `⚠️  No secrets in the ${files.length - notFound} file(s) that exist; ${notFound} path(s) not found and not checked.\n`,
+        ),
+      );
+    } else {
+      console.log(chalk.green.bold('✅ All files clean!\n'));
+    }
     return 0; // Success exit code
   } else {
     console.log(chalk.bold('Summary:'));
     console.log(chalk.yellow(`  ⚠️  Files with secrets: ${filesWithSecrets}`));
     console.log(chalk.red(`  ❌ Total secrets: ${totalSecrets}`));
+    if (notFound > 0) {
+      console.log(chalk.yellow(`  ⚠️  ${files.length - notFound} file(s) checked; ${notFound} path(s) not found and not checked.`));
+    }
     console.log('');
     console.log(chalk.gray('Next steps:'));
     console.log(chalk.gray('  1. Fix the secrets listed above'));

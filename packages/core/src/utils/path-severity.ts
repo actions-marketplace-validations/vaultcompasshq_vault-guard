@@ -1,11 +1,8 @@
 import path from 'path';
 import type { SecretMatch } from '../types';
 import { isDocumentationPath } from './doc-context';
-import { splitPathParts } from './path-parts';
-import {
-  DOCS_VENDOR_DOWNGRADE_IDS,
-  LOW_PRECISION_PATH_DOWNGRADE_IDS,
-} from './path-downgrade-ids';
+import { contextPathFor, splitPathParts } from './path-parts';
+import { LOCALE_PATH_DOWNGRADE_IDS, LOW_PRECISION_PATH_DOWNGRADE_IDS } from './path-downgrade-ids';
 
 /**
  * Pattern IDs whose severity is downgraded to `low` in obvious test / fixture
@@ -21,10 +18,19 @@ import {
  * Hard vendor-anchored API-key patterns (anthropic, aws-access, stripe,
  * github-token, …) are intentionally **absent** from test-path downgrades: a real
  * provider key is a real key even in a test file, and those patterns have
- * near-zero false positives. Documentation paths additionally downgrade a small
- * vendor allowlist via {@link DOCS_VENDOR_DOWNGRADE_IDS}.
+ * near-zero false positives. The same holds in documentation and markdown: a
+ * live key pasted into CLAUDE.md or a docs page is still a live key, so docs
+ * paths get no vendor downgrade either.
  */
 const TEST_PATH_DOWNGRADE_IDS = LOW_PRECISION_PATH_DOWNGRADE_IDS;
+
+/**
+ * Downgrade-eligible rules that documentation paths do NOT downgrade. The PEM
+ * rule only fires when key material follows the header (a bare header is
+ * suppressed upstream), so a hit in a docs or markdown file is a real private
+ * key, not a label. Test / fixture paths still downgrade it.
+ */
+const DOCS_EXEMPT_IDS = new Set(['ssh-private-key']);
 
 /**
  * Segments that indicate a file lives in a test / fixture tree.
@@ -100,23 +106,19 @@ const LOCALE_DIR_SEGMENTS = new Set([
 ]);
 
 /**
- * Locale file basenames: `en.json`, `de-DE.yaml`, `pt_BR.yml`, `zh-Hant.json`.
- */
-const LOCALE_BASENAME = /^[a-z]{2}(?:[-_][A-Za-z]{2,4})?\.(json|ya?ml|ts|js|po|properties)$/;
-
-/**
- * True when a file is a translation catalogue.
+ * True when a file sits under a translation-catalogue directory.
  *
- * These are entirely natural-language strings keyed by identifiers, so a key
- * such as `tfa_secret` or `api_key_label` puts a translated *label* where the
+ * Catalogues are natural-language strings keyed by identifiers, so a key such
+ * as `tfa_secret` or `api_key_label` puts a translated *label* where the
  * generic assignment patterns expect a value -- `tfa_secret: Zwei-Faktor-
- * Authentifizierung` reads as a 29-character high-entropy secret. Translation
- * files never hold real credentials.
+ * Authentifizierung` reads as a 29-character high-entropy secret.
+ *
+ * Only a locale DIRECTORY on the path counts (design 2026-10-12, section 5).
+ * A two-letter file name alone (`db.ts`, `ci.yml`, `sa.json`) used to count,
+ * which downgraded DSNs, private keys and JWTs in those files to `low`.
  */
 export function isLocalePath(filePath: string): boolean {
-  const parts = splitPathParts(filePath);
-  if (parts.some(p => LOCALE_DIR_SEGMENTS.has(p.toLowerCase()))) return true;
-  return LOCALE_BASENAME.test(path.basename(filePath));
+  return splitPathParts(filePath).some(p => LOCALE_DIR_SEGMENTS.has(p.toLowerCase()));
 }
 
 /**
@@ -147,6 +149,15 @@ export function isTestFilePath(filePath: string): boolean {
 }
 
 /**
+ * {@link isTestFilePath} judged relative to `pathRoot`, exactly as
+ * {@link applyPathAwareSeverity} judges it: a directory above the scanned
+ * tree never makes a file a test file.
+ */
+export function isTestContextPath(filePath: string, pathRoot?: string): boolean {
+  return isTestFilePath(contextPathFor(filePath, pathRoot));
+}
+
+/**
  * Downgrade low-precision generic pattern findings to `'low'` severity when
  * they appear inside a test / fixture file.
  *
@@ -160,22 +171,35 @@ function isLowPrecisionContextPath(filePath: string): boolean {
   return isTestFilePath(filePath) || isDocumentationPath(filePath) || isLocalePath(filePath);
 }
 
+/**
+ * `pathRoot` is the directory the scan is rooted at. Context is judged on
+ * `filePath` relative to it (see {@link contextPathFor}), so directories above
+ * the scanned tree never count as test or documentation context.
+ */
 export function applyPathAwareSeverity(
   matches: SecretMatch[],
   filePath: string,
+  pathRoot?: string,
 ): SecretMatch[] {
   if (matches.length === 0) return matches;
-  if (!isLowPrecisionContextPath(filePath)) return matches;
+  const ctxPath = contextPathFor(filePath, pathRoot);
+  if (!isLowPrecisionContextPath(ctxPath)) return matches;
+  // A match is downgraded when ANY context the path is in allows its rule:
+  // a test path the low-precision set (throwaway PEMs and DSNs live there),
+  // a documentation path that set without the PEM rule (a full-body key
+  // pasted into CLAUDE.md is a leak), a locale path only the four generic
+  // rules. The union replaces a docs-only special case that read "not a
+  // locale path" as permission to downgrade the PEM rule.
+  const test = isTestFilePath(ctxPath);
+  const docs = isDocumentationPath(ctxPath);
+  const locale = isLocalePath(ctxPath);
+  const allowed = (id: string): boolean =>
+    (test && TEST_PATH_DOWNGRADE_IDS.has(id)) ||
+    (docs && TEST_PATH_DOWNGRADE_IDS.has(id) && !DOCS_EXEMPT_IDS.has(id)) ||
+    (locale && LOCALE_PATH_DOWNGRADE_IDS.has(id));
 
   return matches.map(m => {
-    if (TEST_PATH_DOWNGRADE_IDS.has(m.type) && m.severity !== 'low') {
-      return { ...m, severity: 'low' as const };
-    }
-    if (
-      isDocumentationPath(filePath) &&
-      DOCS_VENDOR_DOWNGRADE_IDS.has(m.type) &&
-      m.severity !== 'low'
-    ) {
+    if (allowed(m.type) && m.severity !== 'low') {
       return { ...m, severity: 'low' as const };
     }
     return m;

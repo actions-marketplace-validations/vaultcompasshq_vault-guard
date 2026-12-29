@@ -1,9 +1,31 @@
 import { PreCommitHook } from '../pre-commit-hook';
+import { createHash } from 'crypto';
 import fs from 'fs';
 import { spawnSync } from 'child_process';
 import os from 'os';
 import path from 'path';
 import { execSync } from 'child_process';
+
+const GIT_IDENTITY =
+  'git -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false';
+
+/** The whole native script the 1.0.x template wrote, byte for byte. */
+const LEGACY_1_0_SCRIPT = [
+  '#!/bin/sh',
+  '# vault-guard pre-commit hook',
+  'echo "🔍 Running Vault Guard security scan..."',
+  'vault-guard scan',
+  '',
+  'if [ $? -ne 0 ]; then',
+  '  echo ""',
+  '  echo "❌ COMMIT BLOCKED: Secrets detected"',
+  `  echo "💡 Run 'vault-guard fix' to auto-fix issues"`,
+  '  exit 1',
+  'fi',
+  '',
+  'echo "✅ No secrets found, proceeding with commit"',
+  '',
+].join('\n');
 
 // Drives a real commit with a stub vault-guard exiting `exitCode` on PATH,
 // and returns both whether the commit was refused and the captured output
@@ -27,7 +49,9 @@ function driveCommitWithStub(
     let committed = true;
     let output = '';
     try {
-      execSync(`git commit -q -m "should be blocked (exit ${exitCode})"`, {
+      // The fixture carries its own identity and never signs, so the test does
+      // not depend on a global git config (CI runners have none).
+      execSync(`${GIT_IDENTITY} commit -q -m "should be blocked (exit ${exitCode})"`, {
         cwd: dir,
         env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -39,6 +63,49 @@ function driveCommitWithStub(
     }
 
     return { committed, output };
+  } finally {
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * A PATH that holds only what the hook templates and git need (git, dirname, sh)
+ * plus the directory of the stub, and no node: the shell an agent or a GUI
+ * client commits from when node comes from a version manager.
+ */
+function hermeticBin(binDir: string): void {
+  for (const tool of ['git', 'dirname', 'sh']) {
+    const real = execSync(`command -v ${tool}`, { shell: '/bin/sh' }).toString('utf-8').trim();
+    fs.symlinkSync(real, path.join(binDir, tool));
+  }
+}
+
+/**
+ * Drives a real commit of a clean file with `stubBody` as the `vault-guard`
+ * on a PATH that has no node on it (or, with `stubBody` null, no vault-guard
+ * either), and returns the outcome with the output split into lines.
+ */
+function driveCommitOnBarePath(
+  dir: string,
+  stubBody: string | null,
+): { committed: boolean; output: string; lines: string[] } {
+  const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vg-bare-bin-'));
+  try {
+    hermeticBin(binDir);
+    if (stubBody !== null) {
+      const stub = path.join(binDir, 'vault-guard');
+      fs.writeFileSync(stub, stubBody);
+      fs.chmodSync(stub, 0o755);
+    }
+    fs.writeFileSync(path.join(dir, 'clean.txt'), `nothing secret ${Date.now()} ${Math.random()}\n`);
+    execSync('git add -A', { cwd: dir, stdio: 'ignore' });
+    const r = spawnSync(
+      'git',
+      ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'clean change'],
+      { cwd: dir, env: { PATH: binDir, HOME: dir, GIT_CONFIG_GLOBAL: '/dev/null' }, encoding: 'utf-8' },
+    );
+    const output = `${r.stdout ?? ''}${r.stderr ?? ''}`;
+    return { committed: r.status === 0, output, lines: output.split('\n').filter(l => l.trim() !== '') };
   } finally {
     fs.rmSync(binDir, { recursive: true, force: true });
   }
@@ -266,7 +333,7 @@ describe('PreCommitHook', () => {
       fs.mkdirSync(hooksDir, { recursive: true });
       fs.writeFileSync(
         hookPath,
-        '#!/bin/sh\n# vault-guard pre-commit hook\nvault-guard scan --staged\n',
+        LEGACY_1_0_SCRIPT,
         { mode: 0o755 },
       );
       process.chdir(testDir);
@@ -282,7 +349,7 @@ describe('PreCommitHook', () => {
       fs.mkdirSync(hooksDir, { recursive: true });
       fs.writeFileSync(
         hookPath,
-        '#!/bin/sh\n# vault-guard pre-commit hook\nvault-guard scan --staged\n',
+        LEGACY_1_0_SCRIPT,
         { mode: 0o755 },
       );
       process.chdir(testDir);
@@ -298,7 +365,7 @@ describe('PreCommitHook', () => {
       fs.mkdirSync(hooksDir, { recursive: true });
       fs.writeFileSync(
         hookPath,
-        '#!/bin/sh\n# vault-guard pre-commit hook\nvault-guard scan --staged\n',
+        LEGACY_1_0_SCRIPT,
         { mode: 0o755 },
       );
       const cmdPath = path.join(hooksDir, 'pre-commit.cmd');
@@ -312,19 +379,560 @@ describe('PreCommitHook', () => {
       expect(fs.readFileSync(cmdPath, 'utf-8')).toBe(foreign);
     });
 
-    it('should overwrite non-vault-guard hook', () => {
-      fs.mkdirSync(hooksDir, { recursive: true });
-      fs.writeFileSync(hookPath, '#!/bin/sh\necho "other hook"', { mode: 0o755 });
-      process.chdir(testDir);
+    describe('a foreign pre-commit hook is merged into, never overwritten', () => {
+      const FOREIGN = '#!/bin/sh\n# team hook\nnpm run lint-staged\necho "team hook ran"\n';
 
-      const result = preCommitHook.install({ manager: 'native' });
+      function writeForeign(text: string, mode = 0o755): void {
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.writeFileSync(hookPath, text, { mode });
+        fs.chmodSync(hookPath, mode);
+      }
 
-      expect(result.success).toBe(true);
-      expect(result.message).toContain('Pre-commit hook installed');
+      it('keeps every foreign line byte for byte, adds the marked stanza, and keeps the executable bit', () => {
+        writeForeign(FOREIGN);
+        process.chdir(testDir);
 
-      const hookContent = fs.readFileSync(hookPath, 'utf-8');
-      expect(hookContent).toContain('vault-guard');
-      expect(hookContent).toContain('scan --staged');
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('Pre-commit hook installed');
+        expect(result.message).toContain('merged into your existing hook');
+        const after = fs.readFileSync(hookPath, 'utf-8');
+        expect(after).toContain('# --- vault-guard ---');
+        expect(after).toContain('# --- end vault-guard ---');
+        expect(after).toContain('vault-guard scan --staged');
+        // Removing the stanza gives the foreign hook back exactly.
+        expect(after.replace(/# --- vault-guard ---[\s\S]*# --- end vault-guard ---\n/, '')).toBe(FOREIGN);
+        expect(fs.statSync(hookPath).mode & 0o777).toBe(0o755);
+      });
+
+      it('merges rather than adopts a foreign hook whose comment mentions vault-guard and scan --staged (NB5)', () => {
+        const text =
+          '#!/bin/sh\n# team lint hook. TODO: also run vault-guard (scan --staged) once the team agrees.\nnpm run lint-staged\n';
+        writeForeign(text);
+        process.chdir(testDir);
+
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(result.message).not.toMatch(/already installed/i);
+        const after = fs.readFileSync(hookPath, 'utf-8');
+        expect(after).toContain('# --- vault-guard ---');
+        expect(after).toContain('npm run lint-staged');
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(true);
+      });
+
+      it('leaves an own hook unchanged and says it is already installed', () => {
+        process.chdir(testDir);
+        expect(preCommitHook.install({ manager: 'native' }).success).toBe(true);
+        const first = fs.readFileSync(hookPath, 'utf-8');
+
+        const again = preCommitHook.install({ manager: 'native' });
+
+        expect(again.message).toMatch(/Hook already installed/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(first);
+      });
+
+      it('writes the full script over an empty or whitespace-only hook', () => {
+        writeForeign('  \n\n');
+        process.chdir(testDir);
+
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        const after = fs.readFileSync(hookPath, 'utf-8');
+        expect(after).toContain('# vault-guard pre-commit (installed by @vaultcompass/vault-guard)');
+        expect(after).not.toContain('# --- vault-guard ---');
+      });
+
+      it('appends nothing the second time (idempotent)', () => {
+        writeForeign(FOREIGN);
+        process.chdir(testDir);
+        expect(preCommitHook.install({ manager: 'native' }).success).toBe(true);
+        const once = fs.readFileSync(hookPath, 'utf-8');
+
+        const twice = preCommitHook.install({ manager: 'native' });
+
+        expect(twice.message).toMatch(/Hook already installed/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(once);
+      });
+
+      const WIRED_MESSAGE =
+        'The pre-commit hook already mentions vault-guard scan --staged; vault-guard cannot verify that line blocks, so its own stanza was added as well';
+
+      it('adds its own stanza to a hook that already runs vault-guard scan --staged on a live line, and says so', () => {
+        const text = '#!/bin/sh\nnpm test\nvault-guard scan --staged || exit 1\n';
+        writeForeign(text);
+        process.chdir(testDir);
+
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(result.message).toBe(WIRED_MESSAGE);
+        const after = fs.readFileSync(hookPath, 'utf-8');
+        expect(after).toContain('# --- vault-guard ---');
+        expect(after.replace(/# --- vault-guard ---[\s\S]*# --- end vault-guard ---\n/, '')).toBe(text);
+      });
+
+      it.each([
+        ['a heredoc body', '#!/bin/sh\ncat <<EOF\nvault-guard scan --staged\nEOF\n'],
+        ['a multi-line string', "#!/bin/sh\n: '\nvault-guard scan --staged\n'\n"],
+        ['a command substitution', '#!/bin/sh\nout=$(vault-guard scan --staged)\n'],
+        ['an || true', '#!/bin/sh\nvault-guard scan --staged || true\n'],
+        ['dead code after exit', '#!/bin/sh\nexit 0\nvault-guard scan --staged\n'],
+      ])('adds its own stanza to a hook that mentions the command in %s, blocks a staged secret, and adds one stanza on a second install', (_label, text) => {
+        writeForeign(text);
+        process.chdir(testDir);
+
+        const first = preCommitHook.install({ manager: 'native' });
+        expect(first.success).toBe(true);
+        expect(first.message).toBe(WIRED_MESSAGE);
+        const once = fs.readFileSync(hookPath, 'utf-8');
+        expect(once.split('# --- vault-guard ---\n')).toHaveLength(2);
+
+        const blocked = driveCommitWithStub(testDir, 1);
+        expect(blocked.committed).toBe(false);
+        expect(blocked.output).toContain('COMMIT BLOCKED: secrets detected');
+
+        const second = preCommitHook.install({ manager: 'native' });
+        expect(second.message).toMatch(/Hook already installed/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(once);
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(true);
+      });
+
+      it('isInstalled is false for a hook that only mentions the command, so init calls install', () => {
+        writeForeign('#!/bin/sh\nvault-guard scan --staged\n');
+        process.chdir(testDir);
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+      });
+
+      it.each([
+        ['a trailing comment', '#!/bin/sh\nnpm --version >/dev/null  # TODO: && vault-guard scan --staged once the team agrees\n'],
+        ['an echoed double-quoted string', '#!/bin/sh\necho "Reminder: run (vault-guard scan --staged) before pushing"\n'],
+      ])('merges rather than adopts a hook that mentions the command in %s, and the merged hook blocks a staged secret', (_label, text) => {
+        writeForeign(text);
+        process.chdir(testDir);
+
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(result.message).toContain('merged into your existing hook');
+        expect(fs.readFileSync(hookPath, 'utf-8')).toContain('# --- vault-guard ---');
+        const blocked = driveCommitWithStub(testDir, 1);
+        expect(blocked.committed).toBe(false);
+        expect(blocked.output).toContain('stub vault-guard ran: scan --staged');
+      });
+
+      it('still classifies vault-guard scan --staged after && on a code line as wired (the message names it)', () => {
+        writeForeign('#!/bin/sh\nnpm test && vault-guard scan --staged  # gate\n');
+        process.chdir(testDir);
+
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.message).toBe(WIRED_MESSAGE);
+      });
+
+      it('uninstall of a hook that only mentions the command refuses, and leaves it and pre-commit.cmd in place', () => {
+        const text = '#!/bin/sh\nvault-guard scan --staged\n';
+        writeForeign(text);
+        const cmdPath = path.join(hooksDir, 'pre-commit.cmd');
+        fs.writeFileSync(
+          cmdPath,
+          '@echo off\nREM vault-guard pre-commit (installed by @vaultcompass/vault-guard)\ncall vault-guard scan --staged\n',
+        );
+        process.chdir(testDir);
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(text);
+        expect(fs.existsSync(cmdPath)).toBe(true);
+      });
+
+      it('refuses to uninstall a merged hook whose stanza lost its end marker, and changes nothing', () => {
+        writeForeign(FOREIGN);
+        process.chdir(testDir);
+        preCommitHook.install({ manager: 'native' });
+        const damaged = fs.readFileSync(hookPath, 'utf-8').replace('# --- end vault-guard ---\n', '');
+        fs.writeFileSync(hookPath, damaged);
+        const cmdPath = path.join(hooksDir, 'pre-commit.cmd');
+        expect(fs.existsSync(cmdPath)).toBe(true);
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(result.message).toMatch(/damaged/);
+        expect(result.message).toMatch(/by hand/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(damaged);
+        expect(fs.existsSync(cmdPath)).toBe(true);
+      });
+
+      it('refuses to merge into a hook that is not a shell script, and changes nothing', () => {
+        const text = '#!/usr/bin/env python3\nprint("py hook")\n';
+        writeForeign(text);
+        process.chdir(testDir);
+
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(result.message).toMatch(/not a shell script/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(text);
+      });
+
+      it('puts the stanza before a trailing exit 0, so the scan cannot be skipped', () => {
+        writeForeign('#!/bin/sh\necho team\nexit 0\n');
+        process.chdir(testDir);
+        preCommitHook.install({ manager: 'native' });
+
+        const blocked = driveCommitWithStub(testDir, 1);
+        expect(blocked.committed).toBe(false);
+        expect(blocked.output).toContain('stub vault-guard ran: scan --staged');
+      });
+
+      it('blocks a real commit when the scan exits 1, and lets the foreign hook run and the commit through on 0', () => {
+        writeForeign('#!/bin/sh\necho "team hook ran"\n');
+        process.chdir(testDir);
+        preCommitHook.install({ manager: 'native' });
+
+        const blocked = driveCommitWithStub(testDir, 1);
+        expect(blocked.committed).toBe(false);
+        expect(blocked.output).toContain('COMMIT BLOCKED: secrets detected');
+
+        const incomplete = driveCommitWithStub(testDir, 2);
+        expect(incomplete.committed).toBe(false);
+        expect(incomplete.output).toContain('could not complete the scan');
+
+        const clean = driveCommitWithStub(testDir, 0);
+        expect(clean.committed).toBe(true);
+      });
+
+      it('uninstall after a merge gives the foreign hook back byte for byte', () => {
+        writeForeign(FOREIGN);
+        process.chdir(testDir);
+        preCommitHook.install({ manager: 'native' });
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(result.message).toMatch(/stanza/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(FOREIGN);
+        expect(fs.statSync(hookPath).mode & 0o777).toBe(0o755);
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+      });
+
+      it('uninstall leaves a foreign hook that only mentions vault-guard in a comment alone', () => {
+        const text = '#!/bin/sh\n# TODO run vault-guard (scan --staged) someday\nnpm test\n';
+        writeForeign(text);
+        process.chdir(testDir);
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(text);
+      });
+
+      it('uninstall of an owned hook removes the whole file', () => {
+        process.chdir(testDir);
+        preCommitHook.install({ manager: 'native' });
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(fs.existsSync(hookPath)).toBe(false);
+      });
+
+      it('refuses to merge into a hook that is not executable, names it, and changes no byte or mode (issue 232)', () => {
+        writeForeign(FOREIGN, 0o644);
+        process.chdir(testDir);
+
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('hooks/pre-commit');
+        expect(result.message).toMatch(/not executable/);
+        expect(result.message).toMatch(/chmod \+x/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(FOREIGN);
+        expect(fs.statSync(hookPath).mode & 0o777).toBe(0o644);
+        expect(fs.existsSync(path.join(hooksDir, 'pre-commit.cmd'))).toBe(false);
+      });
+
+      it('refuses a merged hook that lost its execute bit instead of saying it is already installed (issue 232)', () => {
+        writeForeign(FOREIGN);
+        process.chdir(testDir);
+        expect(preCommitHook.install({ manager: 'native' }).success).toBe(true);
+        fs.chmodSync(hookPath, 0o644);
+        const merged = fs.readFileSync(hookPath, 'utf-8');
+
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(result.message).not.toMatch(/already installed/i);
+        expect(result.message).toMatch(/not executable/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(merged);
+        expect(fs.statSync(hookPath).mode & 0o777).toBe(0o644);
+      });
+
+      it('makes a hook vault-guard wrote whole executable again, says so, and the hook then blocks a staged secret (issue 232)', () => {
+        process.chdir(testDir);
+        expect(preCommitHook.install({ manager: 'native' }).success).toBe(true);
+        const script = fs.readFileSync(hookPath, 'utf-8');
+        fs.chmodSync(hookPath, 0o644);
+
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(result.message).toMatch(/made .*executable/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(script);
+        expect(fs.statSync(hookPath).mode & 0o111).not.toBe(0);
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(true);
+        const blocked = driveCommitWithStub(testDir, 1);
+        expect(blocked.committed).toBe(false);
+        expect(blocked.output).toContain('COMMIT BLOCKED: secrets detected');
+      });
+    });
+
+    describe('a hook is vault-guard\'s whole only when its bytes are a script vault-guard wrote', () => {
+      function writeHook(text: string, mode = 0o755): void {
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.writeFileSync(hookPath, text, { mode });
+        fs.chmodSync(hookPath, mode);
+      }
+
+      function installedScript(): string {
+        process.chdir(testDir);
+        expect(preCommitHook.install({ manager: 'native' }).success).toBe(true);
+        return fs.readFileSync(hookPath, 'utf-8');
+      }
+
+      it('uninstall deletes a hook equal to the current script, also with CRLF line ends or no final newline', () => {
+        const script = installedScript();
+        for (const variant of [script, script.replace(/\n/g, '\r\n'), script.replace(/\n$/, '')]) {
+          writeHook(variant);
+          const result = preCommitHook.uninstall({ manager: 'native' });
+          expect(result.success).toBe(true);
+          expect(fs.existsSync(hookPath)).toBe(false);
+        }
+      });
+
+      it('uninstall deletes a hook equal to the 1.0.x script', () => {
+        writeHook(LEGACY_1_0_SCRIPT);
+        process.chdir(testDir);
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(fs.existsSync(hookPath)).toBe(false);
+      });
+
+      it('uninstall refuses a vault-guard script with lines added to it, names the file, and changes nothing', () => {
+        const script = installedScript();
+        const edited = `${script}# team addition\nnpm run lint-staged\n`;
+        writeHook(edited);
+        const cmdPath = path.join(hooksDir, 'pre-commit.cmd');
+        expect(fs.existsSync(cmdPath)).toBe(true);
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('pre-commit');
+        expect(result.message).toContain('vault-guard did not write all of it');
+        expect(result.message).toMatch(/by hand/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(edited);
+        expect(fs.existsSync(cmdPath)).toBe(true);
+      });
+
+      it('isInstalled is false for a vault-guard script with lines added to it, and install refuses it, names the file, and changes nothing', () => {
+        const script = installedScript();
+        const edited = `${script}# team addition\n`;
+        writeHook(edited);
+
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+        const result = preCommitHook.install({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('.git/hooks/pre-commit');
+        expect(result.message).toMatch(/edited after install/);
+        expect(result.message).toMatch(/remove the edits/);
+        expect(result.message).toContain('--force');
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(edited);
+      });
+
+      it('install refuses a released vault-guard script with lines added to it, and a hook whose CRLF copy of the script has lines added', () => {
+        const released = [
+          '#!/bin/sh',
+          '# vault-guard pre-commit (installed by @vaultcompass/vault-guard)',
+          'set -e',
+          '',
+          '# Re-attach stdin for GUI git clients.',
+          'if [ -t 0 ]; then :; else exec </dev/tty 2>/dev/null || true; fi',
+          '',
+          'if ! command -v vault-guard >/dev/null 2>&1; then',
+          '  echo "❌ vault-guard: command not found (install: npm i -g @vaultcompass/vault-guard)"',
+          '  exit 1',
+          'fi',
+          '',
+          'echo "🔍 vault-guard: scanning staged files..."',
+          'if vault-guard scan --staged; then',
+          '  echo "✅ vault-guard: no secrets in staged files"',
+          '  exit 0',
+          'fi',
+          '',
+          'echo ""',
+          'echo "❌ COMMIT BLOCKED: secrets detected in staged files"',
+          'echo "💡 Fix or unstage, then retry. Emergency bypass (discouraged): git commit --no-verify"',
+          'exit 1',
+          '',
+        ].join('\n');
+        process.chdir(testDir);
+        for (const edited of [
+          `${released}\n# team addition\n`,
+          `${installedScript().replace(/\n/g, '\r\n')}npm test\r\n`,
+          `${LEGACY_1_0_SCRIPT}npm test\n`,
+        ]) {
+          writeHook(edited);
+          const result = preCommitHook.install({ manager: 'native' });
+          expect(result.success).toBe(false);
+          expect(result.message).toMatch(/edited after install/);
+          expect(fs.readFileSync(hookPath, 'utf-8')).toBe(edited);
+        }
+      });
+
+      it('install --force rewrites a vault-guard script with lines added to it and says the edits were discarded', () => {
+        const script = installedScript();
+        writeHook(`${script}npm run lint-staged\n`);
+
+        const result = preCommitHook.install({ manager: 'native', force: true });
+
+        expect(result.success).toBe(true);
+        expect(result.message).toMatch(/edits .*discarded/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(script);
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(true);
+      });
+
+      it('install --force still merges into a foreign hook that only carries the header line', () => {
+        const foreign =
+          '#!/bin/sh\n# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\necho "team hook ran"\n';
+        writeHook(foreign);
+        process.chdir(testDir);
+
+        const result = preCommitHook.install({ manager: 'native', force: true });
+
+        expect(result.success).toBe(true);
+        const after = fs.readFileSync(hookPath, 'utf-8');
+        expect(after.replace(/# --- vault-guard ---[\s\S]*# --- end vault-guard ---\n/, '')).toBe(foreign);
+      });
+
+      it('uninstall refuses a merged hook whose remainder is still a vault-guard script with edits, and changes nothing', () => {
+        const script = installedScript();
+        // A stanza merged into an edited vault-guard script (what an earlier
+        // install on this branch's history could leave): after the stanza is
+        // removed, the rest still runs vault-guard's own scan.
+        writeHook('#!/bin/sh\necho "team hook ran"\n');
+        expect(preCommitHook.install({ manager: 'native' }).success).toBe(true);
+        const stanza = /# --- vault-guard ---[\s\S]*# --- end vault-guard ---\n/.exec(fs.readFileSync(hookPath, 'utf-8'))![0];
+        const nl = script.indexOf('\n');
+        const merged = `${script.slice(0, nl + 1)}${stanza}${script.slice(nl + 1)}npm test\n`;
+        writeHook(merged);
+        const cmdPath = path.join(hooksDir, 'pre-commit.cmd');
+        expect(fs.existsSync(cmdPath)).toBe(true);
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('.git/hooks/pre-commit');
+        expect(result.message).toMatch(/still a hook vault-guard wrote/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(merged);
+        expect(fs.existsSync(cmdPath)).toBe(true);
+      });
+
+      it('uninstall deletes a vault-guard script with extra trailing blank lines', () => {
+        const script = installedScript();
+        writeHook(`${script}\n\n`);
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(true);
+        expect(fs.existsSync(hookPath)).toBe(false);
+      });
+
+      it('uninstall leaves a hook that only runs vault-guard on a line of its own in place, and says it was kept', () => {
+        const wired = '#!/bin/sh\nvault-guard scan --staged\n';
+        writeHook(wired);
+        process.chdir(testDir);
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+
+        expect(result.success).toBe(false);
+        expect(result.kept).toBe(true);
+        expect(result.message).toMatch(/Leaving it unchanged/);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(wired);
+      });
+
+      it('uninstall with dryRun changes nothing and gives the same answer as the real run', () => {
+        const script = installedScript();
+        const cmdPath = path.join(hooksDir, 'pre-commit.cmd');
+        const owned = preCommitHook.uninstall({ manager: 'native', dryRun: true });
+        expect(owned.success).toBe(true);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(script);
+        expect(fs.existsSync(cmdPath)).toBe(true);
+
+        writeHook(`${script}npm test\n`);
+        const claimed = preCommitHook.uninstall({ manager: 'native', dryRun: true });
+        expect(claimed.success).toBe(false);
+        expect(claimed.kept).toBeUndefined();
+
+        writeHook('#!/bin/sh\nvault-guard scan --staged\n');
+        const wired = preCommitHook.uninstall({ manager: 'native', dryRun: true });
+        expect(wired.success).toBe(false);
+        expect(wired.kept).toBe(true);
+
+        writeHook('#!/bin/sh\necho "team hook ran"\n');
+        expect(preCommitHook.install({ manager: 'native' }).success).toBe(true);
+        const before = fs.readFileSync(hookPath, 'utf-8');
+        const merged = preCommitHook.uninstall({ manager: 'native', dryRun: true });
+        expect(merged.success).toBe(true);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(before);
+        expect(fs.existsSync(cmdPath)).toBe(true);
+      });
+
+      it('merges into a foreign hook that only carries the header line, the merged hook blocks a staged secret, and uninstall gives it back byte for byte', () => {
+        const foreign =
+          '#!/bin/sh\n# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\necho "team hook ran"\n';
+        writeHook(foreign);
+        process.chdir(testDir);
+
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+        const install = preCommitHook.install({ manager: 'native' });
+        expect(install.success).toBe(true);
+        expect(install.message).not.toMatch(/already installed/i);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toContain('# --- end vault-guard ---');
+
+        const blocked = driveCommitWithStub(testDir, 1);
+        expect(blocked.committed).toBe(false);
+        expect(blocked.output).toContain('COMMIT BLOCKED: secrets detected');
+
+        const result = preCommitHook.uninstall({ manager: 'native' });
+        expect(result.success).toBe(true);
+        expect(fs.readFileSync(hookPath, 'utf-8')).toBe(foreign);
+      });
+
+      it('install merges rather than adopts a hook whose stanza lost its end marker', () => {
+        const damaged = '#!/bin/sh\n# --- vault-guard ---\necho "team hook ran"\nexit 0\n';
+        writeHook(damaged);
+        process.chdir(testDir);
+
+        expect(preCommitHook.isInstalled({ manager: 'native' })).toBe(false);
+        const install = preCommitHook.install({ manager: 'native' });
+        expect(install.message).not.toMatch(/already installed/i);
+
+        const blocked = driveCommitWithStub(testDir, 1);
+        expect(blocked.committed).toBe(false);
+        expect(blocked.output).toContain('stub vault-guard ran: scan --staged');
+      });
     });
 
     it('should set executable permissions on hook file', () => {
@@ -398,7 +1006,7 @@ describe('PreCommitHook', () => {
       fs.mkdirSync(hooksDir, { recursive: true });
       fs.writeFileSync(
         hookPath,
-        '#!/bin/sh\n# vault-guard pre-commit hook\nvault-guard scan --staged\n',
+        LEGACY_1_0_SCRIPT,
         { mode: 0o755 },
       );
       process.chdir(testDir);
@@ -432,7 +1040,7 @@ describe('PreCommitHook', () => {
   });
 
   describe('hook content', () => {
-    it('should run vault-guard scan --staged with bypass hint', () => {
+    it('should run vault-guard scan --staged, and name the supported remedies rather than a bypass', () => {
       process.chdir(testDir);
       preCommitHook.install({ manager: 'native' });
 
@@ -440,8 +1048,40 @@ describe('PreCommitHook', () => {
 
       expect(hookContent).toContain('vault-guard scan --staged');
       expect(hookContent).toContain('COMMIT BLOCKED');
-      expect(hookContent).toContain('--no-verify');
+      expect(hookContent).not.toContain('--no-verify');
+      expect(hookContent).toContain('vault-guard: ignore-line');
+      expect(hookContent).toContain('ignore.paths in .vault-guard.json');
+      expect(hookContent).toContain('vault-guard baseline --write, adding --include-critical for a critical finding');
       expect(hookContent).toContain('set -e');
+    });
+
+    /**
+     * Audit 2026-12-09, item 4e. The exit-1 line offered `git commit
+     * --no-verify` as an emergency bypass. It now names the remedies the
+     * README documents for a finding that is not a secret, in every template
+     * vault-guard writes: native, husky, the merged stanza and the Windows
+     * companion.
+     */
+    it.each([
+      ['native', () => hookPath],
+      ['husky', () => path.join(testDir, '.husky', 'pre-commit')],
+      ['stanza', () => hookPath],
+      ['Windows .cmd companion', () => path.join(hooksDir, 'pre-commit.cmd')],
+    ] as const)('the %s text names no bypass flag and names the inline directive, ignore.paths and the baseline', (which, file) => {
+      process.chdir(testDir);
+      if (which === 'stanza') {
+        fs.mkdirSync(hooksDir, { recursive: true });
+        fs.writeFileSync(hookPath, '#!/bin/sh\necho "team hook ran"\n', { mode: 0o755 });
+      }
+      expect(preCommitHook.install({ manager: which === 'husky' ? 'husky' : 'native' }).success).toBe(true);
+
+      const text = fs.readFileSync(file(), 'utf-8');
+
+      expect(text).not.toContain('--no-verify');
+      expect(text).not.toMatch(/bypass \(discouraged\)|bypass \^\(discouraged\^\)/i);
+      expect(text).toContain('vault-guard: ignore-line');
+      expect(text).toContain('ignore.paths in .vault-guard.json');
+      expect(text).toContain('vault-guard baseline --write, adding --include-critical for a critical finding');
     });
 
     it('should have proper shell script structure', () => {
@@ -452,6 +1092,88 @@ describe('PreCommitHook', () => {
 
       expect(hookContent).toMatch(/^#!\/bin\/sh/);
       expect(hookContent).toContain('exit 1');
+    });
+  });
+
+  /**
+   * A hook already installed by 1.15.0 is a file in a user's repository and
+   * still carries the old exit-1 line. When the template text changed, those
+   * bytes moved from "the current template" to the released tables; if they
+   * were missing there, install would treat the hook as foreign and merge a
+   * second scan into it, and uninstall would refuse to remove it.
+   */
+  describe('a hook written by 1.15.0 is still vault-guard\'s after the exit-1 text changed', () => {
+    const fixture = JSON.parse(
+      fs.readFileSync(path.join(__dirname, 'fixtures', 'released-hook-scripts.json'), 'utf8'),
+    ) as {
+      scripts: Array<{ manager: string; versions: string; lines: string[] }>;
+      stanzas: Array<{ versions: string; lines: string[] }>;
+    };
+    const script115 = (manager: 'native' | 'husky'): string =>
+      fixture.scripts.find(s => s.manager === manager && s.versions === '1.15.0')!.lines.join('\n');
+    const stanza115 = fixture.stanzas.find(s => s.versions === '1.15.0')!.lines.join('\n');
+    const fileFor = (manager: 'native' | 'husky'): string =>
+      manager === 'native' ? hookPath : path.join(testDir, '.husky', 'pre-commit');
+
+    it.each(['native', 'husky'] as const)(
+      'a whole %s script from 1.15.0: install reports it as installed and changes no byte, uninstall removes it',
+      manager => {
+        process.chdir(testDir);
+        const p = fileFor(manager);
+        const old = script115(manager);
+        expect(old).toContain('--no-verify');
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, old, { mode: 0o755 });
+
+        expect(preCommitHook.isInstalled({ manager })).toBe(true);
+        const install = preCommitHook.install({ manager });
+        expect(install.success).toBe(true);
+        expect(install.message).toMatch(/Hook already installed|already/i);
+        expect(fs.readFileSync(p, 'utf-8')).toBe(old);
+
+        const uninstall = preCommitHook.uninstall({ manager });
+        expect(uninstall.success).toBe(true);
+        expect(uninstall.kept).toBeUndefined();
+        expect(fs.existsSync(p)).toBe(false);
+      },
+    );
+
+    it.each(['native', 'husky'] as const)(
+      'a %s hook with the 1.15.0 stanza merged in: install adds no second stanza, uninstall leaves only the team lines',
+      manager => {
+        process.chdir(testDir);
+        const p = fileFor(manager);
+        const team = '#!/bin/sh\necho "team hook ran"\n';
+        const merged = `#!/bin/sh\n${stanza115}echo "team hook ran"\n`;
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        fs.writeFileSync(p, merged, { mode: 0o755 });
+
+        const install = preCommitHook.install({ manager });
+        expect(install.success).toBe(true);
+        expect(fs.readFileSync(p, 'utf-8')).toBe(merged);
+
+        const uninstall = preCommitHook.uninstall({ manager });
+        expect(uninstall.success).toBe(true);
+        expect(fs.readFileSync(p, 'utf-8')).toBe(team);
+      },
+    );
+
+    it('re-install refreshes a 1.15.0 Windows .cmd companion to the new text', () => {
+      process.chdir(testDir);
+      fs.mkdirSync(hooksDir, { recursive: true });
+      fs.writeFileSync(hookPath, script115('native'), { mode: 0o755 });
+      const cmdPath = path.join(hooksDir, 'pre-commit.cmd');
+      fs.writeFileSync(
+        cmdPath,
+        '@echo off\r\nREM vault-guard pre-commit\r\ncall vault-guard scan --staged\r\n' +
+          'echo Emergency bypass ^(discouraged^): git commit --no-verify\r\n',
+      );
+
+      expect(preCommitHook.install({ manager: 'native' }).success).toBe(true);
+
+      const cmd = fs.readFileSync(cmdPath, 'utf-8');
+      expect(cmd).not.toContain('--no-verify');
+      expect(cmd).toContain('vault-guard baseline --write');
     });
   });
 
@@ -472,7 +1194,7 @@ describe('PreCommitHook', () => {
       fs.writeFileSync(hookPath, '#!/bin/sh\necho "pre-existing foreign hook"\n', { mode: 0o755 });
 
       const installResult = preCommitHook.install({ manager: 'husky' });
-      expect(installResult.message).toMatch(/Appended vault-guard/);
+      expect(installResult.message).toMatch(/Added the vault-guard stanza/);
       expect(fs.readFileSync(hookPath, 'utf-8')).toContain('pre-existing foreign hook');
       expect(preCommitHook.isInstalled({ manager: 'husky' })).toBe(true);
 
@@ -501,19 +1223,437 @@ describe('PreCommitHook', () => {
       const foreignContent =
         '#!/bin/sh\n# ask on #vault-guard-questions before touching this\nvault-guard scan --staged\necho done\n';
       fs.writeFileSync(hookPath, foreignContent, { mode: 0o755 });
-      expect(preCommitHook.isInstalled({ manager: 'husky' })).toBe(true);
+      // A mention is not an installation: only a script vault-guard wrote
+      // whole, or a complete stanza, is.
+      expect(preCommitHook.isInstalled({ manager: 'husky' })).toBe(false);
 
       const result = preCommitHook.uninstall({ manager: 'husky' });
 
       expect(fs.readFileSync(hookPath, 'utf-8')).toBe(foreignContent);
-      expect(preCommitHook.isInstalled({ manager: 'husky' })).toBe(true);
-      // Required: uninstall reports success only when isInstalled is
-      // false afterwards. It is still true here (we deliberately left
-      // the file untouched rather than guess at what to remove), so this
-      // must not claim success.
+      // The file still runs the command and vault-guard left it untouched
+      // rather than guess at what to remove, so this must not claim success.
       expect(result.success).toBe(false);
       expect(result.message.toLowerCase()).toMatch(/review|manually|unchanged/);
     });
+
+    function writeHuskyHook(text: string): string {
+      fs.mkdirSync(path.join(testDir, '.husky'), { recursive: true });
+      const p = path.join(testDir, '.husky', 'pre-commit');
+      fs.writeFileSync(p, text, { mode: 0o755 });
+      return p;
+    }
+
+    it('husky install merges into a hook that only mentions vault-guard in a comment, rather than adopting it', () => {
+      process.chdir(testDir);
+      const text = '#!/usr/bin/env sh\n# later: vault-guard scan --staged\nnpm test\n';
+      const p = writeHuskyHook(text);
+
+      expect(preCommitHook.isInstalled({ manager: 'husky' })).toBe(false);
+      const result = preCommitHook.install({ manager: 'husky' });
+
+      expect(result.success).toBe(true);
+      expect(result.message).not.toMatch(/already contains/i);
+      const after = fs.readFileSync(p, 'utf-8');
+      expect(after.replace(/# --- vault-guard ---[\s\S]*# --- end vault-guard ---\n/, '')).toBe(text);
+      expect(preCommitHook.isInstalled({ manager: 'husky' })).toBe(true);
+      expect(preCommitHook.install({ manager: 'husky' }).message).toMatch(/already contains/i);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(after);
+    });
+
+    it('husky uninstall after a merge gives the hook back byte for byte', () => {
+      process.chdir(testDir);
+      const text = '#!/usr/bin/env sh\nnpm test\nexit 0\n';
+      const p = writeHuskyHook(text);
+      preCommitHook.install({ manager: 'husky' });
+
+      const result = preCommitHook.uninstall({ manager: 'husky' });
+
+      expect(result.success).toBe(true);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(text);
+    });
+
+    it('husky uninstall refuses a vault-guard script with lines added to it, names the file, and changes nothing', () => {
+      process.chdir(testDir);
+      preCommitHook.install({ manager: 'husky' });
+      const p = path.join(testDir, '.husky', 'pre-commit');
+      const edited = `${fs.readFileSync(p, 'utf-8')}npm run lint-staged\n`;
+      fs.writeFileSync(p, edited);
+
+      const result = preCommitHook.uninstall({ manager: 'husky' });
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('.husky/pre-commit');
+      expect(result.message).toContain('vault-guard did not write all of it');
+      expect(fs.readFileSync(p, 'utf-8')).toBe(edited);
+    });
+
+    it.each([
+      ['the header line alone', '# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\n'],
+      ['the header line and exit 0', '#!/usr/bin/env sh\n# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\nexit 0\n'],
+    ])('husky install merges into a hook with %s rather than adopting it, the staged secret is blocked, and uninstall gives the bytes back', (_shape, text) => {
+      process.chdir(testDir);
+      const p = writeHuskyHook(text);
+      execSync(`git config --local core.hooksPath "${path.join(testDir, '.husky')}"`, { cwd: testDir, stdio: 'ignore' });
+
+      expect(preCommitHook.isInstalled({ manager: 'husky' })).toBe(false);
+      const install = preCommitHook.install({ manager: 'husky' });
+      expect(install.success).toBe(true);
+      expect(install.message).not.toMatch(/already contains/i);
+      expect(install.message).toMatch(/Added the vault-guard stanza/);
+      expect(fs.readFileSync(p, 'utf-8')).toContain('# --- end vault-guard ---');
+
+      const blocked = driveCommitWithStub(testDir, 1);
+      expect(blocked.committed).toBe(false);
+      expect(blocked.output).toContain('stub vault-guard ran: scan --staged');
+      expect(blocked.output).toContain('COMMIT BLOCKED: secrets detected');
+
+      const result = preCommitHook.uninstall({ manager: 'husky' });
+      expect(result.success).toBe(true);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(text);
+    });
+
+    it('husky install refuses a vault-guard script with lines added to it, names the file, and --force rewrites it', () => {
+      process.chdir(testDir);
+      preCommitHook.install({ manager: 'husky' });
+      const p = path.join(testDir, '.husky', 'pre-commit');
+      const script = fs.readFileSync(p, 'utf-8');
+      const edited = `${script}npm run lint-staged\n`;
+      fs.writeFileSync(p, edited);
+
+      const refused = preCommitHook.install({ manager: 'husky' });
+      expect(refused.success).toBe(false);
+      expect(refused.message).toContain('.husky/pre-commit');
+      expect(refused.message).toMatch(/edited after install/);
+      expect(refused.message).toContain('--force');
+      expect(fs.readFileSync(p, 'utf-8')).toBe(edited);
+
+      const forced = preCommitHook.install({ manager: 'husky', force: true });
+      expect(forced.success).toBe(true);
+      expect(forced.message).toMatch(/edits .*discarded/);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(script);
+    });
+
+    it('husky install refuses the 1.0.0 husky script, which has no header line, with lines added to it', () => {
+      process.chdir(testDir);
+      const legacy = [
+        '#!/usr/bin/env sh',
+        'if [ -f "$(dirname "$0")/_/husky.sh" ]; then',
+        '  . "$(dirname "$0")/_/husky.sh"',
+        'fi',
+        '',
+        'if ! command -v vault-guard >/dev/null 2>&1; then',
+        '  echo "❌ vault-guard: command not found (install: npm i -g @vaultcompass/vault-guard)"',
+        '  exit 1',
+        'fi',
+        '',
+        'echo "🔍 vault-guard: scanning staged files..."',
+        'vault-guard scan --staged || {',
+        '  echo ""',
+        '  echo "❌ COMMIT BLOCKED: secrets detected in staged files"',
+        '  echo "💡 git commit --no-verify to bypass (discouraged)"',
+        '  exit 1',
+        '}',
+        'echo "✅ vault-guard: no secrets in staged files"',
+        '',
+      ].join('\n');
+      const edited = `${legacy}npm test\n`;
+      const p = writeHuskyHook(edited);
+
+      const result = preCommitHook.install({ manager: 'husky' });
+
+      expect(result.success).toBe(false);
+      expect(result.message).toMatch(/edited after install/);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(edited);
+    });
+
+    it('husky uninstall refuses a merged hook whose remainder is still a vault-guard script with edits', () => {
+      process.chdir(testDir);
+      preCommitHook.install({ manager: 'husky' });
+      const p = path.join(testDir, '.husky', 'pre-commit');
+      const script = fs.readFileSync(p, 'utf-8');
+      fs.writeFileSync(p, '#!/usr/bin/env sh\nnpm test\n');
+      preCommitHook.install({ manager: 'husky' });
+      const stanza = /# --- vault-guard ---[\s\S]*# --- end vault-guard ---\n/.exec(fs.readFileSync(p, 'utf-8'))![0];
+      const nl = script.indexOf('\n');
+      const merged = `${script.slice(0, nl + 1)}${stanza}${script.slice(nl + 1)}npm test\n`;
+      fs.writeFileSync(p, merged);
+
+      const result = preCommitHook.uninstall({ manager: 'husky' });
+
+      expect(result.success).toBe(false);
+      expect(result.message).toMatch(/still a hook vault-guard wrote/);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(merged);
+    });
+
+    it('husky uninstall marks a hook that only mentions the command as kept', () => {
+      process.chdir(testDir);
+      const text = '#!/bin/sh\nvault-guard scan --staged\n';
+      const p = writeHuskyHook(text);
+
+      const result = preCommitHook.uninstall({ manager: 'husky' });
+
+      expect(result.success).toBe(false);
+      expect(result.kept).toBe(true);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(text);
+    });
+
+    it('husky uninstall still removes the stanza earlier versions appended at the end of a hook', () => {
+      process.chdir(testDir);
+      const text = '#!/bin/sh\necho "pre-existing foreign hook"\n';
+      const p = writeHuskyHook(
+        `${text}\n# --- vault-guard ---\nvault-guard scan --staged || {\n  echo "❌ vault-guard blocked commit"\n  exit 1\n}\n`,
+      );
+
+      const result = preCommitHook.uninstall({ manager: 'husky' });
+
+      expect(result.success).toBe(true);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(text);
+    });
+  });
+
+  describe('a vault-guard script edited anywhere, not only at the end, is still vault-guard\'s', () => {
+    // Released scripts from the checked-in fixture (the em dash is a token there).
+    const released = (
+      JSON.parse(
+        fs.readFileSync(path.join(__dirname, 'fixtures', 'released-hook-scripts.json'), 'utf8'),
+      ) as { scripts: Array<{ manager: string; versions: string; lines: string[] }> }
+    ).scripts;
+    const releasedScript = (manager: string, versions: string): string =>
+      released
+        .find(s => s.manager === manager && s.versions === versions)!
+        .lines.join('\n')
+        .replace(/\{EM_DASH\}/g, String.fromCharCode(0x2014));
+
+    function currentScript(manager: 'native' | 'husky'): string {
+      process.chdir(testDir);
+      const p = manager === 'native' ? hookPath : path.join(testDir, '.husky', 'pre-commit');
+      if (fs.existsSync(p)) fs.rmSync(p);
+      expect(preCommitHook.install({ manager }).success).toBe(true);
+      const text = fs.readFileSync(p, 'utf-8');
+      fs.rmSync(p);
+      const cmd = path.join(hooksDir, 'pre-commit.cmd');
+      if (fs.existsSync(cmd)) fs.rmSync(cmd);
+      return text;
+    }
+
+    function place(manager: 'native' | 'husky', text: string): string {
+      const p = manager === 'native' ? hookPath : path.join(testDir, '.husky', 'pre-commit');
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, text, { mode: 0o755 });
+      return p;
+    }
+
+    const edits: Array<[string, (t: string) => string]> = [
+      ['a line inserted at line 3', t => { const l = t.split('\n'); l.splice(2, 0, 'export PATH="$HOME/bin:$PATH"'); return l.join('\n'); }],
+      ['a template line deleted in the middle', t => t.split('\n').filter(l => !l.includes('command -v vault-guard')).join('\n')],
+      ['a line prepended before the shebang', t => `echo "team prelude"\n${t}`],
+    ];
+
+    const cases: Array<[string, 'native' | 'husky', () => string]> = [
+      ['the current native script', 'native', () => currentScript('native')],
+      ['the 1.4.6 native script', 'native', () => releasedScript('native', '1.4.6 to 1.8.1')],
+      ['the 1.0.0 native script', 'native', () => releasedScript('native', '1.0.0 to 1.3.0')],
+      ['the current husky script', 'husky', () => currentScript('husky')],
+      ['the 1.4.4 husky script', 'husky', () => releasedScript('husky', '1.4.4 to 1.4.5')],
+      ['the headerless 1.0.0 husky script', 'husky', () => releasedScript('husky', '1.0.0 to 1.4.3')],
+    ];
+
+    for (const [label, manager, script] of cases) {
+      for (const [editLabel, edit] of edits) {
+        it(`install refuses ${label} with ${editLabel}, uninstall refuses it, and --force rewrites it`, () => {
+          const current = currentScript(manager);
+          const edited = edit(script());
+          const p = place(manager, edited);
+
+          const install = preCommitHook.install({ manager });
+          expect(install.success).toBe(false);
+          expect(install.message).toMatch(/edited after install/);
+          expect(fs.readFileSync(p, 'utf-8')).toBe(edited);
+
+          const uninstall = preCommitHook.uninstall({ manager });
+          expect(uninstall.success).toBe(false);
+          expect(uninstall.kept).toBeUndefined();
+          expect(fs.readFileSync(p, 'utf-8')).toBe(edited);
+
+          const forced = preCommitHook.install({ manager, force: true });
+          expect(forced.success).toBe(true);
+          expect(forced.discardedEdits).toBe(true);
+          expect(fs.readFileSync(p, 'utf-8')).toBe(current);
+        });
+      }
+
+      it(`uninstall refuses a merged hook whose remainder is ${label} with a line inserted at line 3`, () => {
+        const p = place(manager, '#!/bin/sh\necho "team hook ran"\n');
+        process.chdir(testDir);
+        expect(preCommitHook.install({ manager }).success).toBe(true);
+        const stanza = /# --- vault-guard ---[\s\S]*# --- end vault-guard ---\n/.exec(fs.readFileSync(p, 'utf-8'))![0];
+        const lines = script().split('\n');
+        lines.splice(2, 0, 'export PATH="$HOME/bin:$PATH"');
+        const merged = `${lines[0]}\n${stanza}${lines.slice(1).join('\n')}`;
+        fs.writeFileSync(p, merged);
+
+        const result = preCommitHook.uninstall({ manager });
+
+        expect(result.success).toBe(false);
+        expect(result.message).toMatch(/still a hook vault-guard wrote/);
+        expect(fs.readFileSync(p, 'utf-8')).toBe(merged);
+      });
+    }
+
+    it.each([
+      ['native', '#!/bin/sh\n# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\nnpm test\n', false],
+      ['husky', '#!/usr/bin/env sh\n# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\nnpm test\n', false],
+      ['native', '#!/bin/sh\n# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\nnpx vault-guard scan --staged\n', true],
+    ] as const)('a %s hook with the header line but no scan line of a vault-guard script still gets the stanza', (manager, text, runsScan) => {
+      process.chdir(testDir);
+      const p = place(manager, text);
+
+      const install = preCommitHook.install({ manager });
+
+      expect(install.success).toBe(true);
+      expect(fs.readFileSync(p, 'utf-8')).toContain('# --- end vault-guard ---');
+      const uninstall = preCommitHook.uninstall({ manager });
+      // A remainder that still runs the scan on its own line is kept, not uninstalled.
+      expect(uninstall.success).toBe(!runsScan);
+      expect(Boolean(uninstall.kept)).toBe(runsScan);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(text);
+    });
+
+    it.each(['owned', 'merged'] as const)('a husky dry-run uninstall of a hook that is %s changes no byte', kind => {
+      process.chdir(testDir);
+      const p = path.join(testDir, '.husky', 'pre-commit');
+      if (kind === 'merged') place('husky', '#!/usr/bin/env sh\nnpm test\n');
+      expect(preCommitHook.install({ manager: 'husky' }).success).toBe(true);
+      const before = fs.readFileSync(p, 'utf-8');
+
+      const result = preCommitHook.uninstall({ manager: 'husky', dryRun: true });
+
+      expect(result.success).toBe(true);
+      expect(fs.readFileSync(p, 'utf-8')).toBe(before);
+    });
+  });
+
+  describe('uninstall strips a marked block only when it is a stanza vault-guard released', () => {
+    const FOREIGN = '#!/bin/sh\n# team hook\nnpm run lint-staged\necho "team hook ran"\n';
+    const END = '# --- end vault-guard ---\n';
+    const sha = (p: string): string => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+    const releasedStanza = (
+      JSON.parse(
+        fs.readFileSync(path.join(__dirname, 'fixtures', 'released-hook-scripts.json'), 'utf8'),
+      ) as { stanzas: Array<{ lines: string[] }> }
+    ).stanzas[0].lines.join('\n');
+
+    function hookFor(manager: 'native' | 'husky'): string {
+      return manager === 'native' ? hookPath : path.join(testDir, '.husky', 'pre-commit');
+    }
+
+    /** A foreign hook with vault-guard's stanza merged in by install. */
+    function mergedHook(manager: 'native' | 'husky', foreign = FOREIGN): string {
+      process.chdir(testDir);
+      const p = hookFor(manager);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, foreign, { mode: 0o755 });
+      expect(preCommitHook.install({ manager }).success).toBe(true);
+      return p;
+    }
+
+    const edits: Array<[string, (t: string) => string]> = [
+      ['a user line inside the markers', t => t.replace(END, `echo USERLINE-keep-me-in\n${END}`)],
+      ['a user line replacing a stanza line', t => t.replace('  vault_guard_status=0\n', '  vault_guard_status=0; export TEAM=1\n')],
+      ['a CRLF stanza with a user line inside the markers', t => t.replace(END, `echo USERLINE-keep-me-in\n${END}`).replace(/\n/g, '\r\n')],
+      ['two stanzas', t => t.replace(/(# --- vault-guard ---[\s\S]*# --- end vault-guard ---\n)/, '$1$1')],
+    ];
+
+    for (const manager of ['native', 'husky'] as const) {
+      for (const [label, edit] of edits) {
+        it(`${manager} uninstall refuses a merged hook with ${label}, names the file, and changes no byte`, () => {
+          const p = mergedHook(manager);
+          const edited = edit(fs.readFileSync(p, 'utf-8'));
+          fs.writeFileSync(p, edited);
+          const cmdPath = path.join(hooksDir, 'pre-commit.cmd');
+          const cmdBefore = fs.existsSync(cmdPath) ? sha(cmdPath) : undefined;
+          const before = sha(p);
+
+          const dry = preCommitHook.uninstall({ manager, dryRun: true });
+          const result = preCommitHook.uninstall({ manager });
+
+          expect(result.success).toBe(false);
+          expect(result.kept).toBeUndefined();
+          expect(dry).toEqual(result);
+          expect(result.message).toContain(manager === 'native' ? 'hooks/pre-commit' : '.husky/pre-commit');
+          expect(result.message).toMatch(label === 'two stanzas' ? /more than one vault-guard stanza/ : /edited after install/);
+          expect(result.message).toMatch(/Leaving the hook unchanged/);
+          expect(sha(p)).toBe(before);
+          expect(fs.readFileSync(p, 'utf-8')).toBe(edited);
+          expect(fs.existsSync(cmdPath) ? sha(cmdPath) : undefined).toBe(cmdBefore);
+        });
+      }
+
+      it(`${manager} uninstall still strips an unmodified stanza, also with CRLF line ends`, () => {
+        const p = mergedHook(manager);
+        expect(preCommitHook.uninstall({ manager }).success).toBe(true);
+        expect(fs.readFileSync(p, 'utf-8')).toBe(FOREIGN);
+
+        const crlf = FOREIGN.replace(/\n/g, '\r\n');
+        mergedHook(manager, FOREIGN);
+        fs.writeFileSync(p, fs.readFileSync(p, 'utf-8').replace(/\n/g, '\r\n'));
+        const result = preCommitHook.uninstall({ manager });
+        expect(result.success).toBe(true);
+        expect(fs.readFileSync(p, 'utf-8')).toBe(crlf);
+      });
+
+      it(`${manager} uninstall strips the stanza 1.13.1 and 1.13.2 merged`, () => {
+        process.chdir(testDir);
+        const p = hookFor(manager);
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        const nl = FOREIGN.indexOf('\n');
+        fs.writeFileSync(p, `${FOREIGN.slice(0, nl + 1)}${releasedStanza}${FOREIGN.slice(nl + 1)}`, { mode: 0o755 });
+
+        const result = preCommitHook.uninstall({ manager });
+
+        expect(result.success).toBe(true);
+        expect(fs.readFileSync(p, 'utf-8')).toBe(FOREIGN);
+      });
+    }
+  });
+
+  describe('uninstall reports a hook whose remainder still runs vault-guard as kept, not uninstalled', () => {
+    const SCAN = 'vault-guard scan --staged || status=$?';
+    const HEADER = '# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\n';
+    const shapes: Array<[string, (t: string) => string]> = [
+      ['a double space in the scan line', t => t.replace(SCAN, 'vault-guard  scan --staged || status=$?')],
+      ['a flag added to the scan line', t => t.replace(SCAN, 'vault-guard scan --staged --fail-on high || status=$?')],
+      ['the header line deleted', t => t.replace(HEADER, '')],
+    ];
+
+    for (const manager of ['native', 'husky'] as const) {
+      for (const [label, edit] of shapes) {
+        it(`${manager} uninstall strips the stanza from a vault-guard script with ${label}, keeps the hook, and says so`, () => {
+          process.chdir(testDir);
+          const p = manager === 'native' ? hookPath : path.join(testDir, '.husky', 'pre-commit');
+          expect(preCommitHook.install({ manager }).success).toBe(true);
+          const edited = edit(fs.readFileSync(p, 'utf-8'));
+          expect(edited).not.toBe(fs.readFileSync(p, 'utf-8'));
+          fs.writeFileSync(p, edited);
+          const install = preCommitHook.install({ manager });
+          expect(install.success).toBe(true);
+          const merged = fs.readFileSync(p, 'utf-8');
+          expect(merged).toContain('# --- end vault-guard ---');
+
+          const dry = preCommitHook.uninstall({ manager, dryRun: true });
+          expect(fs.readFileSync(p, 'utf-8')).toBe(merged);
+          const result = preCommitHook.uninstall({ manager });
+
+          expect(result.success).toBe(false);
+          expect(result.kept).toBe(true);
+          expect(dry).toEqual(result);
+          expect(result.message).toMatch(/Removed the vault-guard stanza/);
+          expect(result.message).toMatch(/still runs vault-guard scan/);
+          expect(result.message).toMatch(/left in place/);
+          expect(fs.readFileSync(p, 'utf-8')).toBe(edited);
+        });
+      }
+    }
   });
 
   describe('Lefthook manager', () => {
@@ -740,6 +1880,40 @@ describe('PreCommitHook', () => {
       },
     );
 
+    it('puts the stanza before a trailing exit 0 in .husky/pre-commit, so a staged secret is blocked', () => {
+      buildHusky9Layout(testDir);
+      fs.writeFileSync(path.join(testDir, '.husky', 'pre-commit'), '#!/usr/bin/env sh\necho team\nexit 0\n', {
+        mode: 0o755,
+      });
+      process.chdir(testDir);
+
+      const result = preCommitHook.install({ manager: 'native' });
+      expect(result.success).toBe(true);
+
+      const { committed, output } = driveCommitWithStub(testDir, 1);
+      expect(committed).toBe(false);
+      expect(output).toContain('stub vault-guard ran: scan --staged');
+      expect(output).toContain('COMMIT BLOCKED: secrets detected');
+    });
+
+    it('merges into a .husky/pre-commit that only mentions vault-guard in a comment, so a staged secret is blocked', () => {
+      buildHusky9Layout(testDir);
+      fs.writeFileSync(
+        path.join(testDir, '.husky', 'pre-commit'),
+        '#!/usr/bin/env sh\n# later: vault-guard scan --staged\necho team\n',
+        { mode: 0o755 },
+      );
+      process.chdir(testDir);
+
+      const result = preCommitHook.install({ manager: 'native' });
+      expect(result.success).toBe(true);
+      expect(result.message).not.toMatch(/already contains/i);
+
+      const { committed, output } = driveCommitWithStub(testDir, 1);
+      expect(committed).toBe(false);
+      expect(output).toContain('stub vault-guard ran: scan --staged');
+    });
+
     it('never writes under .husky/_ on uninstall either, and actually removes the tracked hook (isInstalled false afterwards)', () => {
       buildHusky9Layout(testDir);
       process.chdir(testDir);
@@ -953,7 +2127,7 @@ describe('PreCommitHook', () => {
         let committed = true;
         let output = '';
         try {
-          execSync('git commit -q -m "should be blocked"', {
+          execSync(`${GIT_IDENTITY} commit -q -m "should be blocked"`, {
             cwd: testDir,
             env: { ...process.env, PATH: `${binDir}:${process.env.PATH ?? ''}` },
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -1004,13 +2178,14 @@ describe('PreCommitHook', () => {
       fs.writeFileSync(
         path.join(hooksDir, 'pre-commit'),
         '#!/usr/bin/env sh\n. "$(dirname "$0")/h"\n',
+        { mode: 0o755 },
       );
       process.chdir(testDir);
 
       const result = preCommitHook.install({ manager: 'native' });
 
       // Foreign, non-vault-guard content at the REAL (non-redirected)
-      // location -- install()'s existing "overwrite a foreign hook"
+      // location -- install()'s "merge a stanza into a foreign hook"
       // behavior applies here exactly as it would for any other foreign
       // hook, never redirected to .husky/pre-commit.
       expect(result.success).toBe(true);
@@ -1073,12 +2248,15 @@ describe('PreCommitHook', () => {
         expect(output).not.toContain('--no-verify');
       });
 
-      it('still reports a finding as secrets detected on exit 1', () => {
+      it('still reports a finding as secrets detected on exit 1, with the supported remedies and no bypass hint', () => {
         const { committed, output } = driveCommitWithStub(testDir, 1);
 
         expect(committed).toBe(false);
         expect(output).toMatch(/secrets detected/i);
-        expect(output).toContain('--no-verify');
+        expect(output).not.toContain('--no-verify');
+        expect(output).toContain('vault-guard: ignore-line');
+        expect(output).toContain('ignore.paths in .vault-guard.json');
+        expect(output).toContain('vault-guard baseline --write, adding --include-critical for a critical finding');
       });
 
       it('still lets a clean scan through on exit 0', () => {
@@ -1088,19 +2266,202 @@ describe('PreCommitHook', () => {
       });
     });
 
-    it('checks errorlevel 2 before errorlevel 1 in the Windows .cmd companion', () => {
-      setUpRepo();
-      preCommitHook.install({ manager: 'native' });
+    /**
+     * Audit 2026-12-08, M1. A status other than 0, 1 and 2 is the shell or
+     * the kernel speaking, not the scanner: 127 when `vault-guard` is on PATH
+     * and `node` is not (the shebang fails), 126 when it cannot be executed,
+     * 128 + n when it died on a signal. The hook still blocks, and its last
+     * line says the scan could not run, never that secrets were detected.
+     */
+    describe.each([
+      ['native', () => preCommitHook.install({ manager: 'native' })],
+      ['husky', () => preCommitHook.install({ manager: 'husky' })],
+      [
+        'stanza',
+        () => {
+          fs.mkdirSync(hooksDir, { recursive: true });
+          fs.writeFileSync(hookPath, '#!/bin/sh\necho "team hook ran"\n', { mode: 0o755 });
+          return preCommitHook.install({ manager: 'native' });
+        },
+      ],
+    ] as const)('%s template, when the scanner could not run at all', (manager, install) => {
+      beforeEach(() => {
+        setUpRepo();
+        if (manager === 'husky') {
+          fs.mkdirSync(path.join(testDir, '.husky'), { recursive: true });
+          execSync('git config --local core.hooksPath .husky', { cwd: testDir, stdio: 'ignore' });
+        }
+        expect(install().success).toBe(true);
+      });
 
-      const cmd = fs.readFileSync(path.join(hooksDir, 'pre-commit.cmd'), 'utf-8');
+      const lastLine = (lines: string[]): string => lines[lines.length - 1] ?? '';
 
-      // Anchor after the scan call: an earlier `if errorlevel 1` guards the
-      // command-not-found check and is not part of this ordering.
-      const afterScan = cmd.slice(cmd.indexOf('call vault-guard scan --staged'));
-      expect(afterScan).toContain('errorlevel 2');
-      // `if errorlevel N` is true for anything >= N, so the 2 branch is only
-      // ever reachable when it is tested first.
-      expect(afterScan.indexOf('errorlevel 2')).toBeLessThan(afterScan.indexOf('errorlevel 1'));
+      const expectCouldNotRun = (r: { committed: boolean; output: string; lines: string[] }, status: number): void => {
+        expect(r.committed).toBe(false);
+        expect(r.output).not.toMatch(/secrets detected/i);
+        expect(r.output).not.toContain('--no-verify');
+        expect(lastLine(r.lines)).toMatch(/the scan could not run/);
+        expect(lastLine(r.lines)).toMatch(/nothing was checked/);
+        expect(lastLine(r.lines)).toContain(`exit status ${status}`);
+        expect(lastLine(r.lines)).toMatch(/node and vault-guard are on the PATH of the shell that ran git/);
+      };
+
+      it('vault-guard on PATH but no node (status 127): blocks a clean commit and says the scan could not run', () => {
+        const r = driveCommitOnBarePath(testDir, '#!/usr/bin/env node\nprocess.exit(0);\n');
+
+        expectCouldNotRun(r, 127);
+      });
+
+      it.each([
+        [126, 'exit 126'],
+        [3, 'exit 3'],
+        [143, 'kill -TERM $$'],
+      ])('status %i (%s): blocks and says the scan could not run, with the status', (status, body) => {
+        const r = driveCommitOnBarePath(testDir, `#!/bin/sh\n${body}\n`);
+
+        expectCouldNotRun(r, status);
+      });
+
+      it('status 1 is still findings, with the supported remedies and no bypass hint', () => {
+        const r = driveCommitOnBarePath(testDir, '#!/bin/sh\nexit 1\n');
+
+        expect(r.committed).toBe(false);
+        expect(r.output).toMatch(/COMMIT BLOCKED: secrets detected in staged files/);
+        expect(r.output).not.toContain('--no-verify');
+        expect(r.output).toContain('vault-guard: ignore-line');
+        expect(r.output).toContain('ignore.paths in .vault-guard.json');
+        expect(r.output).toContain('vault-guard baseline --write, adding --include-critical for a critical finding');
+        expect(r.output).not.toMatch(/could not run/);
+      });
+
+      it('status 2 keeps its meaning: the scan could not complete, and no bypass hint', () => {
+        const r = driveCommitOnBarePath(testDir, '#!/bin/sh\nexit 2\n');
+
+        expect(r.committed).toBe(false);
+        expect(r.output).toMatch(/could not complete the scan/);
+        expect(r.output).not.toMatch(/secrets detected/i);
+        expect(r.output).not.toContain('--no-verify');
+      });
+
+      it('status 0 lets the commit through', () => {
+        expect(driveCommitOnBarePath(testDir, '#!/bin/sh\nexit 0\n').committed).toBe(true);
+      });
+
+      it('vault-guard not on PATH: blocks, and the last line has the same shape and no bypass hint', () => {
+        const r = driveCommitOnBarePath(testDir, null);
+
+        expect(r.committed).toBe(false);
+        expect(r.output).not.toMatch(/secrets detected/i);
+        expect(r.output).not.toContain('--no-verify');
+        expect(lastLine(r.lines)).toMatch(/the scan could not run/);
+        expect(lastLine(r.lines)).toMatch(/nothing was checked/);
+        expect(lastLine(r.lines)).toMatch(/vault-guard is not on the PATH of the shell that ran git/);
+      });
+    });
+
+    /**
+     * Issue 283: `if errorlevel N` is true for N or greater, so a negative
+     * status (a crashed process on Windows) passed both tests and reached the
+     * success branch, and 3 or more was reported as a scan that started. These
+     * cases read the script's text on every platform; windows-cmd-hook.test.ts
+     * runs it with cmd.exe on Windows.
+     */
+    describe('Windows .cmd companion: the text of the status tests', () => {
+      const SCAN = 'call vault-guard scan --staged';
+      let cmd: string;
+      let lines: string[];
+
+      beforeEach(() => {
+        setUpRepo();
+        preCommitHook.install({ manager: 'native' });
+        cmd = fs.readFileSync(path.join(hooksDir, 'pre-commit.cmd'), 'utf-8');
+        lines = cmd.split('\r\n');
+      });
+
+      it('is plain ASCII with CRLF line ends, so cmd.exe reads it as written under any code page', () => {
+        expect(cmd).toMatch(/^[\r\n\x20-\x7E]+$/);
+        expect(cmd.replace(/\r\n/g, '')).not.toMatch(/[\r\n]/);
+        expect(cmd.endsWith('exit /b 1\r\n')).toBe(true);
+      });
+
+      /** The lines of the `if` block that tests for exactly this status. */
+      const blockFor = (status: number): string[] => {
+        const open = lines.indexOf(`if "%VAULT_GUARD_STATUS%" EQU "${status}" (`);
+        expect(open).toBeGreaterThan(lines.indexOf(SCAN));
+        return lines.slice(open + 1, lines.indexOf(')', open));
+      };
+
+      it('captures ERRORLEVEL on the line right after the scan, before anything can change it', () => {
+        expect(lines[lines.indexOf(SCAN) + 1]).toBe('set "VAULT_GUARD_STATUS=%ERRORLEVEL%"');
+      });
+
+      it('tests exact values after the scan, never `if errorlevel N`', () => {
+        const code = lines.slice(lines.indexOf(SCAN) + 1).filter(line => !/^\s*REM\b/i.test(line));
+
+        expect(code.filter(line => /if\s+(?:not\s+)?errorlevel/i.test(line))).toEqual([]);
+        expect(code.filter(line => /^if /.test(line))).toEqual([
+          'if "%VAULT_GUARD_STATUS%" EQU "0" (',
+          'if "%VAULT_GUARD_STATUS%" EQU "2" (',
+          'if "%VAULT_GUARD_STATUS%" EQU "1" (',
+        ]);
+      });
+
+      it('exits 0 in one place, the status 0 block', () => {
+        expect(lines.filter(line => line.trim() === 'exit /b 0')).toHaveLength(1);
+        expect(blockFor(0).join('\n')).toMatch(/vault-guard: no secrets in staged files\n\s*exit \/b 0$/);
+      });
+
+      it('blocks with its own message on 1 and on 2', () => {
+        expect(blockFor(1).join('\n')).toMatch(/COMMIT BLOCKED: secrets detected in staged files[^]*exit \/b 1$/);
+        expect(blockFor(2).join('\n')).toMatch(/COMMIT BLOCKED: vault-guard could not complete the scan[^]*exit \/b 1$/);
+      });
+
+      it('falls through to a block that says the scan could not run, in the words of the POSIX templates', () => {
+        const posix = fs.readFileSync(hookPath, 'utf-8');
+        const posixLine = /echo "(vault-guard: the scan could not run \(exit status \$status\)[^"]*)"/.exec(posix)![1];
+        const end = lines.slice(lines.lastIndexOf(')') + 1).filter(line => line !== '' && !/^REM\b/.test(line));
+
+        expect(end[0]).toBe('echo.');
+        expect(end[1]).toContain('COMMIT BLOCKED: vault-guard could not run');
+        expect(end[2]).toBe(`echo ${posixLine.replace('$status', '%VAULT_GUARD_STATUS%')}`);
+        expect(end[3]).toBe('exit /b 1');
+        expect(end).toHaveLength(4);
+      });
+
+      it('clears inherited variables before the scan, so the environment cannot supply the status', () => {
+        const before = lines.slice(0, lines.indexOf(SCAN));
+
+        expect(before).toContain('setlocal EnableExtensions DisableDelayedExpansion');
+        expect(before).toContain('set "ERRORLEVEL="');
+        expect(before).toContain('set "VAULT_GUARD_STATUS="');
+      });
+
+      it('turns off the current-directory search right after setlocal, before any command is looked up (issue 316)', () => {
+        const code = lines.filter(line => line !== '' && !/^\s*REM\b/i.test(line));
+
+        expect(code.slice(0, 4)).toEqual([
+          '@echo off',
+          'setlocal EnableExtensions DisableDelayedExpansion',
+          'set "NoDefaultCurrentDirectoryInExePath=1"',
+          'where "$PATH:vault-guard" >nul 2>&1',
+        ]);
+        // Set once, never cleared, and no endlocal drops it before the scan.
+        expect(code.filter(line => /NoDefaultCurrentDirectoryInExePath|endlocal/i.test(line))).toHaveLength(1);
+      });
+
+      it('names vault-guard as a command in two places: where, given PATH alone, and the scan (issue 316)', () => {
+        const commands = lines.filter(line => /vault-guard/.test(line) && !/^\s*(?:REM|echo)\b/i.test(line));
+
+        expect(commands).toEqual(['where "$PATH:vault-guard" >nul 2>&1', SCAN]);
+      });
+
+      it('expands nothing and leaves no bare parenthesis inside a block, and uses no delayed expansion', () => {
+        for (const line of [0, 1, 2].flatMap(blockFor)) {
+          expect(line).not.toMatch(/%/);
+          expect(line).not.toMatch(/(?:^|[^^])[()]/);
+        }
+        expect(cmd).not.toContain('!');
+      });
     });
   });
 });

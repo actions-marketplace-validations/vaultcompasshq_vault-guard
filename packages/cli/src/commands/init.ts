@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { PreCommitHook, type HookManager } from '@vaultcompass/vault-guard-core';
+import { PreCommitHook, classifyPreCommitHook, readRegularFileNoFollow, type HookManager } from '@vaultcompass/vault-guard-core';
 import chalk from 'chalk';
 import {
   MANAGED_FILE_PATHS,
@@ -22,6 +22,8 @@ export interface InitOptions {
   skipWorkflow?: boolean;
   skipConfig?: boolean;
   skipAgentRules?: boolean;
+  /** Rewrite a hook vault-guard wrote that was edited after install, discarding the edits. */
+  force?: boolean;
 }
 
 export interface InitConflict {
@@ -31,7 +33,11 @@ export interface InitConflict {
     | 'foreign_manifest'
     | 'manifest_mismatch'
     | 'not_a_git_repository'
-    | 'foreign_hook';
+    | 'foreign_hook'
+    | 'linked_hook'
+    | 'hook_not_removed';
+  /** For `hook_not_removed`: the uninstaller's own message, naming the file and what to do. */
+  detail?: string;
 }
 
 export interface InitAdvisory {
@@ -111,38 +117,63 @@ function foreignHookConflict(
 ): InitConflict | undefined {
   const hook = new PreCommitHook();
 
+  // Every hook file is read without following a link (design 2026-10-12,
+  // section 13). A link, a dangling one included, or anything that is not a
+  // regular file is a conflict naming the path: init never reads through it,
+  // and the installer would refuse to write through it.
+  type Read = { kind: 'absent' } | { kind: 'file'; text: string } | { kind: 'linked' };
+  const read = (filePath: string): Read => {
+    try {
+      const dirIsLink = fs.lstatSync(path.dirname(filePath)).isSymbolicLink();
+      if (dirIsLink) return { kind: 'linked' };
+    } catch {
+      // The directory does not exist yet.
+    }
+    try {
+      const r = readRegularFileNoFollow(filePath);
+      if (r.kind === 'refused') return { kind: 'linked' };
+      return r;
+    } catch {
+      return { kind: 'linked' };
+    }
+  };
+  const linked = (filePath: string): InitConflict => ({ path: hookRelativePath(cwd, filePath), reason: 'linked_hook' });
+
   // Manager-specific paths first -- lefthook/precommit do not use getPreCommitHookPath
   // (that helper still resolves the native hooks dir for non-husky managers).
   if (manager === 'lefthook') {
     const localPath = path.join(cwd, 'lefthook-local.yml');
-    if (!fs.existsSync(localPath)) return undefined;
-    const content = readFileIfExists(localPath) ?? '';
-    if (content.includes('vault-guard scan --staged')) return undefined;
+    const r = read(localPath);
+    if (r.kind === 'linked') return linked(localPath);
+    if (r.kind === 'absent') return undefined;
+    if (r.text.includes('vault-guard scan --staged')) return undefined;
     return { path: 'lefthook-local.yml', reason: 'foreign_hook' };
   }
   if (manager === 'precommit') {
     const configPath = path.join(cwd, '.pre-commit-config.yaml');
-    if (!fs.existsSync(configPath)) return undefined;
-    const content = readFileIfExists(configPath) ?? '';
-    if (content.includes('vault-guard scan --staged')) return undefined;
+    const r = read(configPath);
+    if (r.kind === 'linked') return linked(configPath);
+    if (r.kind === 'absent') return undefined;
+    if (r.text.includes('vault-guard scan --staged')) return undefined;
     return { path: '.pre-commit-config.yaml', reason: 'foreign_hook' };
   }
   if (manager === 'husky') {
     const hookPath = hook.getPreCommitHookPath(cwd, 'husky');
-    if (!fs.existsSync(hookPath)) return undefined;
-    if (hook.isInstalled({ cwd, manager: 'husky' })) return undefined;
-    const content = readFileIfExists(hookPath) ?? '';
-    if (content.includes('vault-guard')) return undefined;
+    const r = read(hookPath);
+    if (r.kind === 'linked') return linked(hookPath);
+    if (r.kind === 'absent') return undefined;
+    if (r.text.includes('vault-guard')) return undefined;
     return { path: hookRelativePath(cwd, hookPath), reason: 'foreign_hook' };
   }
 
   // native: POSIX hook and optional Windows companion
   const hookPath = hook.getPreCommitHookPath(cwd, 'native');
-  if (fs.existsSync(hookPath) && !hook.isInstalled({ cwd, manager: 'native' })) {
-    const content = readFileIfExists(hookPath) ?? '';
-    if (content.trim().length > 0) {
-      return { path: hookRelativePath(cwd, hookPath), reason: 'foreign_hook' };
-    }
+  const hookRead = read(hookPath);
+  if (hookRead.kind === 'linked') return linked(hookPath);
+  // Same ownership test as the installer and uninstaller (one helper), so a
+  // hook that only mentions vault-guard in a comment is a conflict here too.
+  if (hookRead.kind === 'file' && classifyPreCommitHook(hookRead.text) === 'foreign') {
+    return { path: hookRelativePath(cwd, hookPath), reason: 'foreign_hook' };
   }
 
   // The Windows .cmd companion is native-only and never written under
@@ -151,11 +182,14 @@ function foreignHookConflict(
   // file left inside .husky/_ can never be misread as a foreign hook --
   // no separate isHuskyGeneratedHooksDir guard needed here.
   const cmdPath = hook.getPreCommitCmdPath(cwd);
-  if (cmdPath && fs.existsSync(cmdPath)) {
-    const content = readFileIfExists(cmdPath) ?? '';
-    const isOurs = content.includes('vault-guard') && content.includes('scan --staged');
-    if (content.trim().length > 0 && !isOurs) {
-      return { path: hookRelativePath(cwd, cmdPath), reason: 'foreign_hook' };
+  if (cmdPath) {
+    const r = read(cmdPath);
+    if (r.kind === 'linked') return linked(cmdPath);
+    if (r.kind === 'file') {
+      const isOurs = r.text.includes('vault-guard') && r.text.includes('scan --staged');
+      if (r.text.trim().length > 0 && !isOurs) {
+        return { path: hookRelativePath(cwd, cmdPath), reason: 'foreign_hook' };
+      }
     }
   }
 
@@ -257,6 +291,10 @@ function conflictGuidance(c: InitConflict): string {
         return 'Merge a local vault-guard hook into repos: (see `vault-guard install-hook --manager precommit` error output for a snippet).';
       }
       return 'An existing pre-commit hook is present without vault-guard. Merge `vault-guard scan --staged` manually, or remove the foreign hook if unused.';
+    case 'linked_hook':
+      return 'This hook file (or its directory) is a symlink or not a regular file; vault-guard does not read or write through a link. Replace the link with the file itself, then re-run vault-guard init.';
+    case 'hook_not_removed':
+      return `Fix ${c.path} as described, then re-run vault-guard init --revert. The other init files and the manifest are still in place.`;
     default:
       return 'Resolve manually, then re-run vault-guard init.';
   }
@@ -426,7 +464,12 @@ export function applyInit(plan: InitResult, options: InitOptions = {}): InitResu
     // Always call install for native when planning a hook: first-time write, or
     // idempotent refresh of the optional pre-commit.cmd companion.
     if (!plan.hook.installed || manager === 'native') {
-      const result = hook.install({ cwd, manager });
+      const result = hook.install({ cwd, manager, force: Boolean(options.force) });
+      if (result.success && result.discardedEdits) {
+        plan.actions = plan.actions.map(a =>
+          a.kind === 'hook-install' ? { ...a, detail: `${a.detail ?? manager}; ${result.message}` } : a,
+        );
+      }
       if (!result.success && !plan.hook.installed) {
         return {
           ...plan,
@@ -559,6 +602,39 @@ export function revertInit(options: InitOptions = {}): InitResult {
   const actions: InitPlannedAction[] = [];
   const filePaths = [...manifest.files.map(f => f.path)].reverse();
 
+  // The hook goes first: when the uninstaller refuses (a hook vault-guard did
+  // not write all of it, a damaged stanza), revert stops with nothing removed,
+  // so the manifest is still there to run revert again once the hook is fixed.
+  // A hook the uninstaller leaves in place as not vault-guard's to remove (the
+  // user's own line runs vault-guard) does not stop revert: it is said, and the
+  // other init files go. A dry run asks the same uninstaller, which changes
+  // nothing, so it predicts the same refusal or leave-in-place.
+  let hookKept: string | undefined;
+  if (manifest.hookManager) {
+    const hookResult = new PreCommitHook().uninstall({
+      cwd,
+      manager: manifest.hookManager as HookManager,
+      dryRun,
+    });
+    if (hookResult.kept) {
+      hookKept = hookResult.message;
+    } else if (!hookResult.success) {
+      return {
+        ok: false,
+        dryRun,
+        reverted: false,
+        alreadyInitialized: false,
+        actions: [],
+        advisories: [],
+        conflicts: [
+          { path: manifest.hookPath ?? 'pre-commit', reason: 'hook_not_removed', detail: hookResult.message },
+        ],
+        manifestPath: MANIFEST_RELATIVE_PATH,
+        mcpMergeHint: MCP_MERGE_HINT,
+      };
+    }
+  }
+
   for (const rel of filePaths) {
     actions.push({
       kind: 'skip',
@@ -575,14 +651,12 @@ export function revertInit(options: InitOptions = {}): InitResult {
     actions.push({
       kind: 'hook-install',
       path: manifest.hookPath ?? 'pre-commit',
-      detail: dryRun ? 'would uninstall hook' : 'uninstalled hook',
+      detail: hookKept
+        ? `${dryRun ? 'would leave hook in place' : 'left hook in place'}: ${hookKept}`
+        : dryRun
+          ? 'would uninstall hook'
+          : 'uninstalled hook',
     });
-    if (!dryRun) {
-      new PreCommitHook().uninstall({
-        cwd,
-        manager: manifest.hookManager as HookManager,
-      });
-    }
   }
 
   actions.push({
@@ -618,6 +692,15 @@ export function revertInit(options: InitOptions = {}): InitResult {
 function printHuman(result: InitResult, options: InitOptions): void {
   if (options.revert) {
     if (!result.ok) {
+      const hookConflict = result.conflicts.find(c => c.reason === 'hook_not_removed');
+      if (hookConflict) {
+        console.error(
+          chalk.red(result.dryRun ? '❌ Revert would stop, nothing would be removed:' : '❌ Revert stopped, nothing removed:'),
+          hookConflict.detail ?? hookConflict.path,
+        );
+        console.error(chalk.gray(`      → ${conflictGuidance(hookConflict)}`));
+        return;
+      }
       console.error(chalk.red('❌ Revert failed:'), 'no valid init manifest found');
       return;
     }
@@ -646,6 +729,13 @@ function printHuman(result: InitResult, options: InitOptions): void {
       }
     }
     console.error(chalk.gray('\nResolve manually, then re-run vault-guard init.'));
+    return;
+  }
+
+  if (!result.ok) {
+    // applyInit appends the failed step last (hook install, file or manifest write).
+    const failed = result.actions[result.actions.length - 1];
+    console.error(chalk.red.bold('❌ Init stopped:'), failed?.detail ?? 'unknown failure');
     return;
   }
 
@@ -693,6 +783,13 @@ function printHuman(result: InitResult, options: InitOptions): void {
         '      token (sk-ant-, ghp_, AKIA, ...) in a test still blocks, live or not.\n' +
         '      Build fake tokens from fragments joined at runtime, or use placeholder\n' +
         '      words like EXAMPLE/test. See docs/RULES.md for the downgrade rules.',
+    ),
+  );
+
+  // One line, and nothing more: init never writes the baseline.
+  console.log(
+    chalk.gray(
+      '\nFindings already in the tree: review them with "vault-guard baseline", then accept them with "vault-guard baseline --write" from the repository root and commit the file through review.',
     ),
   );
 

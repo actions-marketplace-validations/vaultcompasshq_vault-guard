@@ -1,8 +1,13 @@
 import path from 'path';
 import { formatJson, formatSarif, type FileScanResult } from '../../scan-output';
-import { fingerprintForMatch } from '../../match-fingerprint';
+import {
+  fingerprintForMatch,
+  contentFingerprint,
+  contentFingerprintForMatch,
+} from '../../match-fingerprint';
 import type { SecretMatch } from '../../types';
 import type { Diagnostic } from '../../diagnostics';
+import { valueFields } from '../../value-digest';
 
 function makeMatch(over: Partial<SecretMatch> = {}): SecretMatch {
   return {
@@ -26,7 +31,29 @@ describe('scan-output formatters', () => {
     it('formatJson rewrites absolute paths inside cwd as relative', () => {
       const results: FileScanResult[] = [{ file: insideFile, matches: [makeMatch()] }];
       const out = JSON.parse(formatJson(results, { cwd }));
-      expect(out.results[0].file).toBe(path.join('src', 'leak.ts'));
+      // Forward slashes on every OS (SARIF requires it; consumers such as
+      // conductor expect it). Literal, so this fails under path.win32 too.
+      expect(out.results[0].file).toBe('src/leak.ts');
+    });
+
+    it('formatJson uses forward slashes for a Windows-shaped relative path', () => {
+      const results: FileScanResult[] = [{ file: 'src\\a.ts', matches: [makeMatch()] }];
+      const out = JSON.parse(formatJson(results, { cwd }));
+      expect(out.results[0].file).toBe('src/a.ts');
+    });
+
+    it('formatJson relativises a Windows drive-letter absolute path and uses forward slashes', () => {
+      const results: FileScanResult[] = [
+        { file: 'C:\\repo\\project\\src\\a.ts', matches: [makeMatch()] },
+      ];
+      const out = JSON.parse(formatJson(results, { cwd: 'C:\\repo\\project' }));
+      expect(out.results[0].file).toBe('src/a.ts');
+    });
+
+    it('formatJson keeps a Windows path outside cwd absolute, with forward slashes', () => {
+      const results: FileScanResult[] = [{ file: 'D:\\other\\a.ts', matches: [makeMatch()] }];
+      const out = JSON.parse(formatJson(results, { cwd: 'C:\\repo\\project' }));
+      expect(out.results[0].file).toBe('D:/other/a.ts');
     });
 
     it('formatJson preserves paths that are outside cwd (no .. traversal)', () => {
@@ -115,12 +142,48 @@ describe('scan-output formatters', () => {
       expect(uri).toBe('src/leak.ts');
     });
 
-    it('formatJson ignores the scan root and stays relative to cwd', () => {
+    // Changed deliberately (feat: relative paths): this test used to pin that
+    // formatJson ignored scanRoot, which left every finding of a scan whose
+    // target sat outside the cwd as an absolute machine path.
+    it('formatJson relativizes a file outside cwd but inside the scan root, like SARIF', () => {
       const results: FileScanResult[] = [
         { file: '/repo/other/src/leak.ts', matches: [makeMatch()] },
       ];
       const out = JSON.parse(formatJson(results, { cwd, scanRoot: '/repo/other' }));
-      expect(out.results[0].file).toBe('/repo/other/src/leak.ts');
+      expect(out.results[0].file).toBe('src/leak.ts');
+    });
+
+    it('formatJson keeps the file cwd-relative when the scan root is nested inside cwd', () => {
+      const results: FileScanResult[] = [
+        { file: '/repo/a/src/leak.ts', matches: [makeMatch()] },
+      ];
+      const out = JSON.parse(formatJson(results, { cwd: '/repo', scanRoot: '/repo/a' }));
+      expect(out.results[0].file).toBe('a/src/leak.ts');
+    });
+
+    it('formatJson resolves a relative path outside cwd against cwd before judging it', () => {
+      const results: FileScanResult[] = [{ file: '../b/src/leak.ts', matches: [makeMatch()] }];
+      const out = JSON.parse(formatJson(results, { cwd: '/repo/a', scanRoot: '/repo/b' }));
+      expect(out.results[0].file).toBe('src/leak.ts');
+    });
+
+    it('formatJson keeps a file outside the scan root absolute rather than a .. traversal', () => {
+      // insideFile is inside cwd but outside the scan root, so this passes
+      // only if the scan root, not the cwd, is the base.
+      const results: FileScanResult[] = [{ file: insideFile, matches: [makeMatch()] }];
+      const out = JSON.parse(formatJson(results, { cwd, scanRoot: '/repo/other' }));
+      expect(out.results[0].file).toBe(insideFile);
+    });
+
+    it('formatJson fingerprints do not change with the scan root', () => {
+      const results: FileScanResult[] = [
+        { file: '/repo/other/src/leak.ts', matches: [makeMatch()] },
+      ];
+      const without = JSON.parse(formatJson(results, { cwd }));
+      const withRoot = JSON.parse(formatJson(results, { cwd, scanRoot: '/repo/other' }));
+      expect(withRoot.results[0].matches[0].fingerprint).toBe(
+        without.results[0].matches[0].fingerprint,
+      );
     });
 
     it('formatSarif emits a forward-slash relative uri with no leading ./ or /', () => {
@@ -165,6 +228,42 @@ describe('scan-output formatters', () => {
       expect(partialFingerprints).toBeDefined();
       expect(partialFingerprints['vault-guard/v1']).toBe(expectedFingerprint);
       expect(partialFingerprints['vault-guard/v1']).toBe(fingerprintForMatch(cwd, file, match));
+    });
+
+    it('adds the content fingerprint as vault-guard/v3 and in JSON, keyed on the content root', () => {
+      const cwd = '/repo/project/sub';
+      const contentRoot = '/repo/project';
+      const file = '/repo/project/sub/src/leak.ts';
+      const raw = `sk-ant-${'a'.repeat(30)}`;
+      const match = makeMatch(valueFields(raw));
+      const results: FileScanResult[] = [{ file, matches: [match] }];
+      const expected = contentFingerprint('sub/src/leak.ts', 'anthropic', raw);
+      expect(contentFingerprintForMatch(contentRoot, file, match)).toBe(expected);
+
+      const jsonMatch = JSON.parse(formatJson(results, { cwd, contentRoot })).results[0].matches[0];
+      expect(jsonMatch.content_fingerprint).toBe(expected);
+      // The positional fingerprint keeps its meaning.
+      expect(jsonMatch.fingerprint).toBe(fingerprintForMatch(cwd, file, match));
+
+      const sarif = JSON.parse(formatSarif(results, { cwd, contentRoot }));
+      expect(sarif.runs[0].results[0].partialFingerprints['vault-guard/v3']).toBe(expected);
+      expect(sarif.runs[0].results[0].partialFingerprints).not.toHaveProperty('vault-guard/v2');
+      // Neither format carries the raw value or the in-process digest.
+      for (const doc of [formatJson(results, { cwd, contentRoot }), formatSarif(results, { cwd, contentRoot })]) {
+        expect(doc).not.toContain(raw);
+        expect(doc).not.toContain(match.valueDigest as string);
+      }
+    });
+
+    it('a header-only match has no content fingerprint in either format', () => {
+      const results: FileScanResult[] = [
+        { file: '/repo/project/k.pem', matches: [makeMatch({ type: 'ssh-private-key' })] },
+      ];
+      const jsonMatch = JSON.parse(formatJson(results, { cwd: '/repo/project' })).results[0]
+        .matches[0];
+      expect(jsonMatch).not.toHaveProperty('content_fingerprint');
+      const sarif = JSON.parse(formatSarif(results, { cwd: '/repo/project' }));
+      expect(sarif.runs[0].results[0].partialFingerprints).not.toHaveProperty('vault-guard/v3');
     });
   });
 

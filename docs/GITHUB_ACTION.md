@@ -9,12 +9,12 @@ The composite action in the **repository root** installs the published
 1. **`actions/checkout`** of your repository **before** this action (the action
    does not check out your code; it only installs Node and the scanner).
 2. A **published** `@vaultcompass/vault-guard` at the exact version the
-   `version` input names (default `1.8.0`, the scanner this Action tag shipped
+   `version` input names (default `1.15.5`, the scanner this Action tag shipped
    with).
 
 ## The Action tag and the scanner version are two numbers
 
-`vaultcompasshq/vault-guard@v1.8.0` installs `@vaultcompass/vault-guard@1.8.0`:
+`vaultcompasshq/vault-guard@v1.15.5` installs `@vaultcompass/vault-guard@1.15.5`:
 this is a package release, so the tag and the scanner move together. They are
 still allowed to differ -- `vaultcompasshq/vault-guard@v1.7.4` installed
 `@vaultcompass/vault-guard@1.7.0`; 1.7.1 through 1.7.4 were all action-only
@@ -94,7 +94,7 @@ judge.
 
 | Input           | Default                     | Description |
 |----------------|-----------------------------|-------------|
-| `version`      | `1.8.0`                     | **Exact** version of `@vaultcompass/vault-guard`, validated against `^(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$`. A dist-tag (`latest`, `next`, `beta`), a range, a prerelease, or a leading zero is refused, and so is anything below **1.7.0**, the oldest scanner this Action tag can drive. **On a pull request it may not go below the scanner this Action tag ships** (`1.8.0` today); pinning forward is still allowed there. The default is the scanner this Action tag shipped with; leaving the input out is the recommended shape. |
+| `version`      | `1.15.5`                    | **Exact** version of `@vaultcompass/vault-guard`, validated against `^(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)\.(0\|[1-9][0-9]*)$`. A dist-tag (`latest`, `next`, `beta`), a range, a prerelease, or a leading zero is refused, and so is anything below **1.7.0**, the oldest scanner this Action tag can drive. **On a pull request it may not go below the scanner this Action tag ships** (`1.15.5` today); pinning forward is still allowed there. The default is the scanner this Action tag shipped with; leaving the input out is the recommended shape. |
 | `path`         | `.`                         | Subdirectory to scan, relative to workspace root. Must not begin with `-`, contain `..`, or resolve outside the workspace through a symlink. |
 | `format`       | `sarif`                     | `sarif`, `json`, or `text`. |
 | `sarif-output` | `vault-guard-results.sarif` | Output file path **under** `GITHUB_WORKSPACE`. May not resolve under `.github/`, and may not resolve through a symlink at the file or at any directory on the way to it. |
@@ -246,10 +246,10 @@ jobs:
       # default token is read-only, so the upload 403s without it.
       security-events: write
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: vaultcompasshq/vault-guard@v1.8.0
+      - uses: vaultcompasshq/vault-guard@dcc04c4a3c665d0f94cb2a6546e21d6c805844b2 # v1.15.5
         with:
           format: sarif
 ```
@@ -280,8 +280,8 @@ not a clean scan and must not be reported as findings either.
 ## Example: fail the job on secrets
 
 ```yaml
-- uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-- uses: vaultcompasshq/vault-guard@v1.8.0
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+- uses: vaultcompasshq/vault-guard@dcc04c4a3c665d0f94cb2a6546e21d6c805844b2 # v1.15.5
   id: vg
   with:
     format: text
@@ -297,17 +297,36 @@ Use `format: sarif` and pipe output is already written to disk by the action
 step (`tee`). Chain `github/codeql-action/upload-sarif` as in the root
 `README.md` example.
 
-### Exit 2 leaves the SARIF file empty, and `results-file` empty with it
+### Exit 2, the SARIF file and the upload guard
 
-Exit 2 means the run could not establish something it needed and scanned
-nothing: a base ref it cannot read, a base config that fails validation, a
-staged file it cannot read. There is deliberately no SARIF document in that
-case, because a document reporting zero results would be a claim the run did
-not earn. The action still `tee`s stdout, so the file exists and is **empty**.
+Exit 2 means vault-guard cannot vouch for the result. It comes in two shapes,
+and they leave different things on disk.
 
-An `upload-sarif` step with a bare `if: always()` then fails on that empty file,
-and its error is the one people read first, sitting on top of the real message
-further up the log. Since `@v1.7.1` the action publishes `results-file` **only
+**The run could not start.** A base ref it cannot read, a base config that
+fails validation, a scan target outside the base repository, a target that
+resolved to no files. There is deliberately no SARIF document in that case,
+because a document reporting zero results would be a claim the run did not
+earn. The action still `tee`s stdout, so the file exists and is **empty**, and
+`results-file` is empty with it.
+
+**The scan was incomplete.** A file it should have scanned was not: unreadable,
+over the 32 MiB limit, over the per-file CPU-time budget twice, a tracked file missing on
+disk (a sparse checkout), or a path named to the `check` command that does not
+exist. Pull-request, directory and staged runs all exit 2 here **with** a SARIF
+document. That
+document covers only the files that were scanned. Its invocation has
+`executionSuccessful: false`, each unscanned file is an error-level tool
+execution notification, and `runs[0].properties.vault_guard_run.unscannable_files`
+counts them. The log names each file and the `ignore.paths` entry that would
+declare it; on a pull request that entry is read from the base ref, so it has to
+land there first.
+
+Uploading the incomplete document would tell Code Scanning that the files it
+does not mention are clean: an alert an earlier analysis raised in a file this
+run did not scan is absent from it, and Code Scanning treats an alert missing
+from the latest analysis as fixed. So the recommended guard uploads only a
+verdict (exit 0 or 1) with a document behind it. The job still fails on exit 2,
+and the log says why. Since `@v1.7.1` the action publishes `results-file` **only
 when the file has content**, so the guard is one expression rather than a step
 of its own:
 
@@ -318,17 +337,27 @@ of its own:
       # the step fails with a 403 that says nothing about the scan.
       security-events: write
     steps:
-      - uses: vaultcompasshq/vault-guard@v1.8.0
+      - uses: vaultcompasshq/vault-guard@dcc04c4a3c665d0f94cb2a6546e21d6c805844b2 # v1.15.5
         id: vg
         with:
           format: sarif
-      # Pinned to a commit, not to `v3`: this runs in your repository with the
+      # Pinned to a commit, not to a tag: this runs in your repository with the
       # permission above. Same SHA `vault-guard init` scaffolds.
-      - uses: github/codeql-action/upload-sarif@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0
-        if: always() && steps.vg.outputs.results-file != ''
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        if: always() && steps.vg.outputs.results-file != '' && steps.vg.outputs.exit-code != '2'
         with:
           sarif_file: ${{ steps.vg.outputs.results-file }}
 ```
+
+If you would rather see the partial results in Code Scanning anyway, drop the
+`exit-code` clause, knowing that the upload then speaks only for the files that
+were scanned.
+
+**If you wrote your workflow before 1.9.1, update the upload step.** Newly
+generated workflows skip the upload when the scan step's exit code is 2. A
+workflow that only checks that the results file is set uploads the partial
+document on an incomplete run. Use the condition shown above:
+`if: always() && steps.vg.outputs.results-file != '' && steps.vg.outputs.exit-code != '2'`.
 
 On `@v1.7.0` and earlier the output always named the file, empty or not, and the
 check had to be a shell step of its own reading `-s "${SARIF_FILE}"` -- with the

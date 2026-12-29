@@ -1,7 +1,8 @@
 {
   "name": "@vaultcompass/vault-guard",
-  "version": "1.8.0",
+  "version": "1.15.5",
   "description": "Block secrets at commit and in CI. Pre-commit hooks, SARIF output, and fast staged-file scans for AI-native workflows.",
+  "license": "MIT",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "files": [
@@ -38,7 +39,13 @@
     "cli",
     "security",
     "secret-scanner",
-    "pre-commit-hook"
+    "pre-commit-hook",
+    "secrets-detection",
+    "sarif",
+    "github-actions",
+    "guardrails",
+    "ai-coding",
+    "mcp"
   ],
   "dependencies": {
     "@vaultcompass/vault-guard-core": "workspace:*",
@@ -48,9 +55,9 @@
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
-    "@types/node": "^25.9.3",
-    "jest": "^30.4.2",
-    "ts-jest": "^29.4.11",
+    "@types/node": "^26.6.12",
+    "jest": "^30.5.2",
+    "ts-jest": "^29.4.15",
     "typescript": "^5.3.3"
   }
 }

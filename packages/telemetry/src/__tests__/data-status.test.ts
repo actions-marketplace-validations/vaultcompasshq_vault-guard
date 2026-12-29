@@ -38,21 +38,21 @@ describe('TelemetryStore.getDataStatus', () => {
       store.recordUsage({
         provider: 'anthropic',
         model: 'claude-x',
-        cwd: '/home/alice/secret-project',
+        cwd: '/srv/alice/secret-project',
         inputTokens: 10,
         outputTokens: 5,
       });
       store.recordUsage({
         provider: 'anthropic',
         model: 'claude-y',
-        cwd: '/home/alice/other-project',
+        cwd: '/srv/alice/other-project',
         inputTokens: 20,
         outputTokens: 8,
       });
       store.recordSession({
         eventType: 'apply',
         model: 'claude-x',
-        cwd: '/home/alice/secret-project',
+        cwd: '/srv/alice/secret-project',
       });
 
       const status = store.getDataStatus(dbPath);
@@ -111,14 +111,14 @@ describe('TelemetryStore.getDataStatus', () => {
       store.recordUsage({
         provider: 'anthropic',
         model: 'm',
-        cwd: '/home/x/proj',
+        cwd: '/srv/x/proj',
         inputTokens: 7,
         outputTokens: 3,
         source: 'unit',
       });
       store.recordSession({
         eventType: 'apply',
-        cwd: '/home/x/proj',
+        cwd: '/srv/x/proj',
         linesAccepted: 4,
       });
 

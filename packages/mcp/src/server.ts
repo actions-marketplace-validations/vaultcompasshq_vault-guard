@@ -9,10 +9,24 @@ import {
   TokenCounter,
   formatJson,
   formatSarif,
+  formGroups,
+  primeContentFingerprints,
+  contentKeyCapDiagnostic,
+  contentRunCounts,
+  climbsOut,
   type FileScanResult,
   type JsonRunMetadata,
   type VaultGuardConfig,
 } from '@vaultcompass/vault-guard-core';
+
+/**
+ * The two content counts a tool summary carries (design 2026-10-17 data
+ * files, section 8.4). `total_matches` keeps counting matches, never groups.
+ */
+function contentSummary(results: FileScanResult[], contentRoot: string | undefined): { demoted_matches: number; match_groups: number } {
+  const c = contentRunCounts(results, formGroups(results, { contentRoot }));
+  return { demoted_matches: c.demoted_matches, match_groups: c.match_groups };
+}
 import { TelemetryStore, TelemetryUnavailableError } from '@vaultcompass/vault-guard-telemetry';
 import { scanWorkspaceDirectory, MCP_SCAN_BUDGET_MS } from './workspace-scan';
 
@@ -69,13 +83,20 @@ function makeScanner(config: VaultGuardConfig): SecretScanner {
 }
 
 /**
- * Largest input any single scan tool will read into memory. Matches the
- * per-file cap `scanWorkspaceDirectory` already enforces (see
- * `workspace-scan.ts`), so `scan_file` and `scan_text` cannot be pointed at an
- * arbitrarily large blob to exhaust the host process that `scan_workspace`
- * would have streamed within the same bound.
+ * Largest input `scan_file` and `scan_text` will read into memory: 10 MiB, so
+ * neither can be pointed at an arbitrarily large blob to exhaust the host
+ * process. This is NOT the same as `scan_workspace`, which reads each file
+ * whole up to the core scan limit of 32 MiB (`MAX_SCAN_FILE_BYTES`, see
+ * `workspace-scan.ts`) and lists a larger file as not scanned.
  */
 const MAX_SCAN_BYTES = 10 * 1024 * 1024;
+
+/** A match as the tool returns it: everything but the in-process `valueDigest`. */
+function withoutValueDigest(m: FileScanResult['matches'][number]): Omit<FileScanResult['matches'][number], 'valueDigest'> {
+  const { valueDigest: _inProcessOnly, ...rest } = m;
+  void _inProcessOnly;
+  return rest;
+}
 
 function toolPayload(obj: unknown): { content: Array<{ type: 'text'; text: string }> } {
   return {
@@ -85,7 +106,7 @@ function toolPayload(obj: unknown): { content: Array<{ type: 'text'; text: strin
 
 function isPathInside(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (!climbsOut(rel) && !path.isAbsolute(rel));
 }
 
 function realpathIfExists(p: string): string {
@@ -187,7 +208,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
     {
       title: 'Scan workspace directory',
       description:
-        'Run the Vault Guard secret scanner on a directory (respects .gitignore). Returns JSON, SARIF string, and summary.',
+        'Run the Vault Guard secret scanner on a directory (inside git: tracked files, whatever .gitignore says, plus untracked files .gitignore does not exclude; outside git: respects .gitignore). Returns JSON, SARIF string, and summary. Files not scanned (over the size limit or unreadable) and files whose scan exceeded the time budget are listed in the summary (files_not_scanned, not_scanned, files_over_scan_budget, over_budget) and in the JSON run data (unscannable_files, unscannable). The SARIF run data carries the count as unscannable_files, with one notification per file.',
       inputSchema: {
         root: z.string().optional().describe('Directory to scan (default: process.cwd())'),
       },
@@ -201,31 +222,59 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       }
       const dir = resolved.path;
       const t0 = Date.now();
-      const { results, filesScanned, bytesScanned, overBudget } = await scanWorkspaceDirectory(
-        dir,
-        scanner,
-        10,
-        configIgnorePatterns(config),
-      );
+      const outcome = await scanWorkspaceDirectory(dir, scanner, 10, configIgnorePatterns(config));
+      const { results, filesScanned, bytesScanned, overBudget, unscannable } = outcome;
+      // The JSON and SARIF below key content fingerprints on `dir` (a slow KDF): compute them concurrently first.
+      const contentKeys = await primeContentFingerprints(dir, results);
+      const keyDiagnostics = contentKeys.overCap > 0 ? [contentKeyCapDiagnostic(contentKeys)] : [];
+      // What the embedded documents must also say: every file this run did not
+      // vouch for, with the same kinds the CLI uses (an over-budget file counts,
+      // as it does there). Paths are relative to the scanned directory.
+      const relToDir = (f: string): string => path.relative(dir, f).split(path.sep).join('/');
+      const notVouched = [
+        ...unscannable.map(u => ({ file: relToDir(u.file), kind: u.kind })),
+        ...overBudget.map(o => ({ file: relToDir(o.file), kind: 'scan_budget' })),
+      ];
       const run: JsonRunMetadata = {
         duration_ms: Date.now() - t0,
         files_scanned: filesScanned,
         bytes_scanned: bytesScanned,
         patterns_active: scanner.getActivePatternCount(),
+        // The binary counts of the 2026-10-17 design, section 5, always present.
+        binary_files_skipped: outcome.binaryFilesSkipped,
+        binary_files_skipped_by_family: { ...outcome.binaryFilesSkippedByFamily },
+        binary_worktree_copies_skipped: outcome.binaryWorktreeCopiesSkipped,
+        binary_type_mismatch_scanned: outcome.binaryTypeMismatch.length,
+        binary_type_mismatch: outcome.binaryTypeMismatch.map(m => ({ file: relToDir(m.file), family: m.family })),
+        scan_budget_retimed: outcome.scanBudgetRetimed,
+        ...(notVouched.length > 0
+          ? { unscannable_files: notVouched.length, unscannable: notVouched }
+          : {}),
       };
       return toolPayload({
         summary: {
           files_with_secrets: results.length,
           total_matches: results.reduce((n, r) => n + r.matches.length, 0),
+          ...contentSummary(results, dir),
           // Post-hoc: these files WERE scanned, but took long enough that the
           // result is not trusted. Surfaced so an agent is not handed a silent
           // "clean" for a file whose scan behaved pathologically.
           ...(overBudget.length > 0 ? { files_over_scan_budget: overBudget.length } : {}),
+          // Not scanned at all (over the size limit or unreadable): never a clean.
+          ...(unscannable.length > 0 ? { files_not_scanned: unscannable.length } : {}),
         },
-        ...(overBudget.length > 0 ? { over_budget: overBudget } : {}),
-        json: JSON.parse(formatJson(results, { cwd: dir, run })) as unknown,
-        sarif: formatSarif(results, { cwd: dir, run }),
-        results,
+        ...(overBudget.length > 0
+          ? { over_budget: overBudget.map(o => ({ ...o, file: relToDir(o.file) })) }
+          : {}),
+        ...(unscannable.length > 0
+          ? { not_scanned: unscannable.map(u => ({ ...u, file: relToDir(u.file) })) }
+          : {}),
+        json: JSON.parse(formatJson(results, { cwd: dir, run, contentKeys, diagnostics: keyDiagnostics })) as unknown,
+        sarif: formatSarif(results, { cwd: dir, run, contentKeys, diagnostics: keyDiagnostics }),
+        // Same paths as the embedded documents: relative to the scanned directory.
+        // Without the in-process value digest: it means nothing outside this
+        // process and is never published. The content key is in `json`.
+        results: results.map(r => ({ ...r, file: relToDir(r.file), matches: r.matches.map(withoutValueDigest) })),
       });
     },
   );
@@ -255,7 +304,7 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         return toolPayload({ error: 'file_too_large', path: fp, bytes: st.size, max_bytes: MAX_SCAN_BYTES });
       }
       const t0 = Date.now();
-      const matches = scanner.scan(fp);
+      const matches = scanner.scan(fp, { pathRoot: workspaceRoot });
       const elapsed = Date.now() - t0;
       const run: JsonRunMetadata = {
         duration_ms: elapsed,
@@ -264,6 +313,8 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         patterns_active: scanner.getActivePatternCount(),
       };
       const results: FileScanResult[] = matches.length ? [{ file: fp, matches }] : [];
+      const contentKeys = await primeContentFingerprints(workspaceRoot, results);
+      const keyDiagnostics = contentKeys.overCap > 0 ? [contentKeyCapDiagnostic(contentKeys)] : [];
       // Post-hoc budget: the scan is synchronous and already finished, so this
       // cannot preempt a runaway. It marks the result as untrusted rather than
       // handing an agent a silent "clean".
@@ -272,13 +323,22 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         summary: {
           files_with_secrets: results.length,
           total_matches: matches.length,
+          ...contentSummary(results, workspaceRoot),
           ...(overBudget ? { over_scan_budget: true } : {}),
         },
         ...(overBudget
-          ? { over_budget: [{ file: fp, elapsed_ms: elapsed, budget_ms: MCP_SCAN_BUDGET_MS }] }
+          ? {
+              over_budget: [
+                {
+                  file: path.relative(workspaceRoot, fp).split(path.sep).join('/'),
+                  elapsed_ms: elapsed,
+                  budget_ms: MCP_SCAN_BUDGET_MS,
+                },
+              ],
+            }
           : {}),
-        json: JSON.parse(formatJson(results, { cwd: workspaceRoot, run })) as unknown,
-        sarif: formatSarif(results, { cwd: workspaceRoot, run }),
+        json: JSON.parse(formatJson(results, { cwd: workspaceRoot, run, contentKeys, diagnostics: keyDiagnostics })) as unknown,
+        sarif: formatSarif(results, { cwd: workspaceRoot, run, contentKeys, diagnostics: keyDiagnostics }),
       });
     },
   );
@@ -307,6 +367,9 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
       const matches = scanner.scanContent(text);
       const label = virtual_path ?? 'inline://snippet';
       const results: FileScanResult[] = matches.length ? [{ file: label, matches }] : [];
+      // Keyed on the label (cwd null below). Primed off the event loop, under the cap.
+      const contentKeys = await primeContentFingerprints(process.cwd(), results);
+      const keyDiagnostics = contentKeys.overCap > 0 ? [contentKeyCapDiagnostic(contentKeys)] : [];
       const run: JsonRunMetadata = {
         duration_ms: Date.now() - t0,
         files_scanned: 1,
@@ -314,10 +377,10 @@ export function createMcpServer(options: McpServerOptions = {}): McpServer {
         patterns_active: scanner.getActivePatternCount(),
       };
       return toolPayload({
-        summary: { total_matches: matches.length },
+        summary: { total_matches: matches.length, ...contentSummary(results, undefined) },
         // virtual_path is a label, not a real path; skip relativization to preserve it verbatim.
-        json: JSON.parse(formatJson(results, { cwd: null, run })) as unknown,
-        sarif: formatSarif(results, { cwd: null, run }),
+        json: JSON.parse(formatJson(results, { cwd: null, run, contentKeys, diagnostics: keyDiagnostics })) as unknown,
+        sarif: formatSarif(results, { cwd: null, run, contentKeys, diagnostics: keyDiagnostics }),
       });
     },
   );

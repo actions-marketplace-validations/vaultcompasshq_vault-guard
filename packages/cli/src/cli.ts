@@ -1,5 +1,6 @@
-import { Command } from 'commander';
+import { Command, CommanderError } from 'commander';
 import { scanCommand, OutputFormat } from './commands/scan';
+import { baselineCommand } from './commands/baseline';
 import { installHookCommand } from './commands/install-hook';
 import { tokensCommand } from './commands/tokens';
 import { fixCommand } from './commands/fix';
@@ -18,8 +19,31 @@ function setExitCode(exitCode: number): void {
   }
 }
 
+/**
+ * Last-resort handler for anything that escapes a command: a Commander usage
+ * error (unknown option, missing argument) or an unexpected throw.
+ *
+ * Exit 1 is reserved for "scanned, and findings exist", so both are exit 2.
+ * `--help` and `--version` are also delivered as CommanderErrors (with exit
+ * code 0) once `exitOverride` is on, and stay 0.
+ */
+export function handleFatalError(error: unknown): void {
+  if (error instanceof CommanderError) {
+    // Commander has already written its own message to stderr.
+    process.exitCode = error.exitCode === 0 ? 0 : 2;
+    return;
+  }
+  console.error(error);
+  process.exitCode = 2;
+}
+
+const SCAN_FORMATS = ['text', 'json', 'sarif'] as const;
+
 export function buildCli(): Command {
   const program = new Command();
+  // Set before any subcommand is created so they inherit it. Without it,
+  // Commander calls process.exit(1) itself on a usage error.
+  program.exitOverride();
 
   program
     .name('vault-guard')
@@ -51,19 +75,53 @@ export function buildCli(): Command {
       '--trust-base <ref>',
       'Pull-request mode: read .vault-guard.json, .vault-guard.local.json and the baseline from <ref> and scan the head tree. Exits 2 if <ref> cannot be read. Do not pass this from a pre-commit hook.',
     )
+    .option('--verbose', 'List the file and line of each placeholder skip. The value is not printed.', false)
     .action(
       async (
         path: string,
-        options: { format: string; staged?: boolean; failOn?: string; trustBase?: string },
+        options: { format: string; staged?: boolean; failOn?: string; trustBase?: string; verbose?: boolean },
       ) => {
-        const format = (options.format as OutputFormat) ?? 'text';
+        const format = options.format as OutputFormat;
+        if (!(SCAN_FORMATS as readonly string[]).includes(format)) {
+          console.error(
+            `error: unknown --format value '${options.format}' (expected ${SCAN_FORMATS.join(' | ')}). Nothing was scanned.`,
+          );
+          setExitCode(2);
+          return;
+        }
         const exitCode = await scanCommand(
           path,
           format,
           Boolean(options.staged),
           options.failOn,
           options.trustBase,
+          Boolean(options.verbose),
         );
+        setExitCode(exitCode);
+      },
+    );
+
+  program
+    .command('baseline')
+    .description(
+      'Accept the findings that would block today: print them (dry run), or write .vault-guard.baseline.json with --write',
+    )
+    .argument('[path]', 'Path to scan', '.')
+    .option('--write', 'Write .vault-guard.baseline.json at the repository root', false)
+    .option('--include-critical', 'Also accept critical findings (refused by default: rotate them)', false)
+    .option('--trust-base <ref>', 'Refused: a pull request cannot accept its own findings')
+    .option('--staged', 'Refused: the baseline describes the tree, not the index', false)
+    .action(
+      async (
+        target: string,
+        options: { write?: boolean; includeCritical?: boolean; trustBase?: string; staged?: boolean },
+      ) => {
+        const exitCode = await baselineCommand(target, {
+          write: Boolean(options.write),
+          includeCritical: Boolean(options.includeCritical),
+          trustBase: options.trustBase,
+          staged: Boolean(options.staged),
+        });
         setExitCode(exitCode);
       },
     );
@@ -83,6 +141,11 @@ export function buildCli(): Command {
     .option('--skip-workflow', 'Do not create .github/workflows/vault-guard.yml', false)
     .option('--skip-config', 'Do not create .vault-guard.json', false)
     .option('--skip-agent-rules', 'Do not create .vault-guard/mcp-snippet.json or agent-rules.md', false)
+    .option(
+      '--force',
+      'Rewrite a pre-commit hook vault-guard wrote that was edited after install, discarding the edits',
+      false,
+    )
     .action(
       async (options: {
         dryRun?: boolean;
@@ -93,6 +156,7 @@ export function buildCli(): Command {
         skipWorkflow?: boolean;
         skipConfig?: boolean;
         skipAgentRules?: boolean;
+        force?: boolean;
       }) => {
         const m = (options.manager ?? 'native').toLowerCase();
         if (!['native', 'husky', 'lefthook', 'precommit'].includes(m)) {
@@ -109,6 +173,7 @@ export function buildCli(): Command {
           skipWorkflow: Boolean(options.skipWorkflow),
           skipConfig: Boolean(options.skipConfig),
           skipAgentRules: Boolean(options.skipAgentRules),
+          force: Boolean(options.force),
         });
         setExitCode(exitCode);
       },
@@ -123,7 +188,12 @@ export function buildCli(): Command {
       'Hook integration: native | husky | lefthook | precommit',
       'native',
     )
-    .action(async (options: { manager: string }) => {
+    .option(
+      '--force',
+      'Rewrite a pre-commit hook vault-guard wrote that was edited after install, discarding the edits',
+      false,
+    )
+    .action(async (options: { manager: string; force?: boolean }) => {
       const m = (options.manager ?? 'native').toLowerCase() as
         | 'native'
         | 'husky'
@@ -134,7 +204,7 @@ export function buildCli(): Command {
         process.exitCode = 1;
         return;
       }
-      await installHookCommand(m);
+      await installHookCommand(m, { force: Boolean(options.force) });
     });
 
   // Tokens command

@@ -2,6 +2,8 @@ import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { GitError } from '../errors';
+import { decodeTextBuffer } from './text-decode';
+import { FileTooLargeError, MAX_SCAN_FILE_BYTES } from './scan-file';
 
 /**
  * Repository config that must never be allowed to decide what vault-guard
@@ -30,7 +32,7 @@ const FORCED_GIT_CONFIG = ['-c', 'diff.relative=false', '-c', 'core.quotePath=fa
  * Resolve symlinks in a directory path, falling back to the input when it
  * cannot be resolved. Git reports the physical worktree root, so a caller
  * that passes a symlinked path (`/var/folders/...` on macOS, where the real
- * directory is `/private/var/folders/...`) would otherwise produce a bogus
+ * directory is the same path under `/private`) would otherwise produce a bogus
  * `path.relative` against it.
  */
 function canonicalDir(dir: string): string {
@@ -67,14 +69,18 @@ const worktreeRootCache = new Map<string, string>();
  * mis-resolves every staged path, which is exactly the failure this function
  * exists to prevent.
  */
-export function getGitWorkTreeRoot(cwd: string = process.cwd()): string {
-  const cached = worktreeRootCache.get(cwd);
+export function getGitWorkTreeRoot(cwd: string = process.cwd(), env?: NodeJS.ProcessEnv): string {
+  // Keyed by environment too: a plain run's clean lookup and a staged run's
+  // inherited one may answer differently in the same process.
+  const key = `${env === undefined ? 'inherited' : 'given'}\0${cwd}`;
+  const cached = worktreeRootCache.get(key);
   if (cached !== undefined) return cached;
   const args = [...FORCED_GIT_CONFIG, 'rev-parse', '--show-toplevel'];
   let out: string;
   try {
     out = execFileSync('git', args, {
       cwd,
+      ...(env !== undefined ? { env } : {}),
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -95,7 +101,7 @@ export function getGitWorkTreeRoot(cwd: string = process.cwd()): string {
     );
   }
   const resolved = canonicalDir(root);
-  worktreeRootCache.set(cwd, resolved);
+  worktreeRootCache.set(key, resolved);
   return resolved;
 }
 
@@ -115,11 +121,15 @@ export const STAGED_DIFF_ARGV: readonly string[] = [
   ...FORCED_GIT_CONFIG,
   'diff',
   '--cached',
-  '--name-only',
+  // `--raw --no-abbrev`, not `--name-only`: each record then carries the new
+  // side's mode and full object id, so the blob is read by object id with no
+  // second listing (design 2026-10-12, 2.3).
+  '--raw',
+  '--no-abbrev',
   '--diff-filter=ACMRT',
   // A staged submodule pointer bump is listed here as an ordinary path,
   // but its index entry is a gitlink (mode 160000) rather than a blob, so
-  // `git show :<path>` answers "fatal: bad object". There is no content
+  // there is no blob behind it to read. There is no content
   // behind a gitlink for this scanner to read, and treating one as an
   // unreadable file made every routine submodule bump block the commit
   // with a message about detected secrets. Dropping the entry is correct,
@@ -128,6 +138,39 @@ export const STAGED_DIFF_ARGV: readonly string[] = [
   '--ignore-submodules=all',
   '-z',
 ];
+
+/** One staged path, with the new side's mode and blob object id. */
+export interface StagedEntry {
+  /** Absolute path, resolved against the worktree root. */
+  path: string;
+  mode: string;
+  oid: string;
+}
+
+/**
+ * Parse `git diff --raw -z` output: `:<old mode> <new mode> <old id> <new id>
+ * <status>` NUL `<path>` NUL, with a second path for a rename or copy (the
+ * destination, which is what is staged).
+ */
+export function parseStagedRaw(out: string, root: string): StagedEntry[] {
+  const parts = out.split('\0');
+  const entries: StagedEntry[] = [];
+  for (let i = 0; i < parts.length; ) {
+    const meta = parts[i];
+    if (!meta || !meta.startsWith(':')) {
+      i++;
+      continue;
+    }
+    const fields = meta.slice(1).split(' ');
+    const status = fields[4] ?? '';
+    const twoPaths = status.startsWith('R') || status.startsWith('C');
+    const rel = twoPaths ? parts[i + 2] : parts[i + 1];
+    i += twoPaths ? 3 : 2;
+    if (rel === undefined || rel.length === 0) continue;
+    entries.push({ path: path.resolve(root, rel), mode: fields[1], oid: fields[3] });
+  }
+  return entries;
+}
 
 /**
  * Return absolute paths of files staged for commit (cached index vs HEAD).
@@ -150,6 +193,16 @@ export const STAGED_DIFF_ARGV: readonly string[] = [
  * staged" result in pre-commit, letting secrets through undetected.
  */
 export function getGitStagedFilePaths(cwd: string = process.cwd()): string[] {
+  return getGitStagedEntries(cwd).map(e => e.path);
+}
+
+/**
+ * {@link getGitStagedFilePaths} with each path's staged mode and blob object
+ * id. Runs with the INHERITED environment on purpose: in a `git commit -a`
+ * hook `GIT_INDEX_FILE` names the index that will be committed, and in a
+ * repository reached only through `GIT_DIR` that is the only way to it.
+ */
+export function getGitStagedEntries(cwd: string = process.cwd()): StagedEntry[] {
   const root = getGitWorkTreeRoot(cwd);
   const args = [...STAGED_DIFF_ARGV];
   let out: string;
@@ -158,6 +211,7 @@ export function getGitStagedFilePaths(cwd: string = process.cwd()): string[] {
       cwd: root,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 512 * 1024 * 1024,
     });
   } catch (err) {
     throw new GitError(
@@ -171,10 +225,7 @@ export function getGitStagedFilePaths(cwd: string = process.cwd()): string[] {
   // exactly as git produced them. Trimming here would corrupt the legal (if
   // unusual) filename with leading or trailing whitespace into a path that
   // does not exist.
-  return out
-    .split('\0')
-    .filter(Boolean)
-    .map((rel) => path.resolve(root, rel));
+  return parseStagedRaw(out, root);
 }
 
 /**
@@ -235,6 +286,17 @@ function parseStagedBlobId(lsFilesOutput: string, rootRelative: string): string 
  * than relying on one more corner of that grammar behaving as expected.
  */
 export function readGitIndexFile(cwd: string, filePath: string): string {
+  // Bytes, then decoded with the shared BOM sniff: a staged UTF-16 blob must
+  // reach the scanner as text, not as garbage with a NUL between characters.
+  return decodeTextBuffer(readGitIndexBytes(cwd, filePath));
+}
+
+/**
+ * The raw bytes of a staged blob, resolved exactly as {@link readGitIndexFile}
+ * does. A `--staged` run takes a baseline entry's file digest over these, the
+ * bytes that were scanned, never over the working tree.
+ */
+export function readGitIndexBytes(cwd: string, filePath: string): Buffer {
   const root = getGitWorkTreeRoot(cwd);
   const abs = path.resolve(canonicalDir(cwd), filePath);
   const rootRelative = path.relative(root, abs).split(path.sep).join('/');
@@ -246,7 +308,7 @@ export function readGitIndexFile(cwd: string, filePath: string): string {
       cwd: root,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      maxBuffer: 32 * 1024 * 1024,
+      maxBuffer: MAX_SCAN_FILE_BYTES,
     });
   } catch (err) {
     throw new GitError(
@@ -269,16 +331,43 @@ export function readGitIndexFile(cwd: string, filePath: string): string {
   try {
     return execFileSync('git', catArgs, {
       cwd: root,
-      encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      maxBuffer: 32 * 1024 * 1024,
+      // The raw blob size, the same limit directory mode applies to bytes on
+      // disk: git's output exceeding it fails the read with ENOBUFS, which
+      // the catch below turns into FileTooLargeError.
+      maxBuffer: MAX_SCAN_FILE_BYTES,
     });
   } catch (err) {
+    // Output over maxBuffer means the blob is over the limit. Thrown as the same
+    // FileTooLargeError a file on disk produces, so the caller reports it with
+    // the same wording and exclude rather than as a raw buffer error.
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOBUFS') {
+      throw new FileTooLargeError(stagedBlobSize(root, blobId), MAX_SCAN_FILE_BYTES);
+    }
     throw new GitError(
       `Failed to read staged blob for ${rootRelative}\nUnderlying error: ${String(err)}`,
       `git ${catArgs.join(' ')}`,
       err,
     );
+  }
+}
+
+/**
+ * Size in bytes of a blob, for the too-large message. Falls back to one byte
+ * over the limit when git cannot say, which is still true: the read already
+ * overflowed it.
+ */
+function stagedBlobSize(root: string, blobId: string): number {
+  try {
+    const out = execFileSync('git', [...FORCED_GIT_CONFIG, 'cat-file', '-s', blobId], {
+      cwd: root,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const n = Number.parseInt(out.trim(), 10);
+    return Number.isFinite(n) ? n : MAX_SCAN_FILE_BYTES + 1;
+  } catch {
+    return MAX_SCAN_FILE_BYTES + 1;
   }
 }
 

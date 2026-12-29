@@ -1,9 +1,21 @@
 import fs from 'fs';
-import { SecretMatch } from '../types';
+import { valueFields } from '../value-digest';
+import { SecretMatch, type ContentDemotion } from '../types';
+import {
+  GROUP_MIN,
+  RunIndex,
+  dataShape,
+  encodedPayloadDemotion,
+  groupSlot,
+  hasSlots,
+  isBase64Char,
+} from '../utils/data-shape';
 import { VaultGuardConfig } from '../config';
 import { shannonEntropy, DEFAULT_ENTROPY_THRESHOLD } from '../utils/entropy';
-import { isPlaceholderSecret, isNonSecretConnectionString, isSampleJwt, isRedactedTemplateValue, isEnvVarNameToken, isCodeIdentifierReference, isPasswordHash, isPemHeaderWithoutBody, isSequentialRunPlaceholder } from '../utils/placeholder';
+import { isPlaceholderSecret, isNonSecretConnectionString, isSampleJwt, isRedactedTemplateValue, isEnvVarNameToken, isCodeIdentifierReference, isPasswordHash, isPemHeaderWithoutBody, isSequentialRunPlaceholder, isShortDockerPatExample } from '../utils/placeholder';
 import { applyPathAwareSeverity } from '../utils/path-severity';
+import { contextPathFor } from '../utils/path-parts';
+import { decodeTextBuffer } from '../utils/text-decode';
 import { LOW_PRECISION_PATH_DOWNGRADE_IDS } from '../utils/path-downgrade-ids';
 import { findInlineTestRegions, isInsideInlineTestRegion } from '../utils/inline-test-context';
 import { shouldSuppressDocContextMatch, isInsidePythonTripleQuoted } from '../utils/doc-context';
@@ -19,6 +31,16 @@ import {
 interface PatternEntry {
   regex: RegExp;
   severity: SecretMatch['severity'];
+  /**
+   * True when the match text contains the secret itself, so a digest of it
+   * identifies one particular secret. False when the rule matches only a fixed
+   * marker (the PEM header line that opens a private key, or the JSON type
+   * field that names a service account): the match text
+   * is then the same for every key, and a baseline entry keyed on it would
+   * suppress any replacement key. Required, with no default, so every rule
+   * added later has to decide. User `extra_patterns` are always false.
+   */
+  valueBearing: boolean;
   /**
    * Minimum Shannon entropy (bits/char) required for the raw matched value.
    * If set and the match falls below the threshold the match is dropped  -- 
@@ -60,7 +82,7 @@ interface PatternEntry {
  */
 const BUILTIN_PATTERNS: ReadonlyMap<string, PatternEntry> = new Map([
   // --- AI / ML providers ---
-  ['anthropic',         { regex: /sk-ant-[a-zA-Z0-9_-]{20,}/g,                                                         severity: 'critical' }],
+  ['anthropic',         { regex: /sk-ant-[a-zA-Z0-9_-]{20,}/g,                                                         severity: 'critical', valueBearing: true }],
   // OpenAI key formats. All current keys embed the T3BlbkFJ watermark (base64 "OpenAI").
   // Specific prefixes are ordered first so they get their own rule title (blast radius differs).
   // The legacy sk- catch-all uses the watermark + token-boundary so it does not shadow the
@@ -70,27 +92,27 @@ const BUILTIN_PATTERNS: ReadonlyMap<string, PatternEntry> = new Map([
   // That pattern fires on any base64/hex blob following `sk-` and floods false positives; the
   // watermark is the only reliable discriminator, matching the gitleaks/trufflehog consensus.
   // Do not re-add a bare `sk-[A-Za-z0-9]{N,}` rule without an entropy gate and a bench FP guard.
-  ['openai-project',    { regex: /sk-proj-[A-Za-z0-9_-]{20,100}T3BlbkFJ[A-Za-z0-9_-]{20,100}/g,                       severity: 'critical' }],
-  ['openai-svcacct',    { regex: /sk-svcacct-[A-Za-z0-9_-]{20,100}T3BlbkFJ[A-Za-z0-9_-]{20,100}/g,                    severity: 'critical' }],
-  ['openai-admin',      { regex: /sk-admin-[A-Za-z0-9_-]{20,100}T3BlbkFJ[A-Za-z0-9_-]{20,100}/g,                      severity: 'critical' }],
+  ['openai-project',    { regex: /sk-proj-[A-Za-z0-9_-]{20,100}T3BlbkFJ[A-Za-z0-9_-]{20,100}/g,                       severity: 'critical', valueBearing: true }],
+  ['openai-svcacct',    { regex: /sk-svcacct-[A-Za-z0-9_-]{20,100}T3BlbkFJ[A-Za-z0-9_-]{20,100}/g,                    severity: 'critical', valueBearing: true }],
+  ['openai-admin',      { regex: /sk-admin-[A-Za-z0-9_-]{20,100}T3BlbkFJ[A-Za-z0-9_-]{20,100}/g,                      severity: 'critical', valueBearing: true }],
   // Legacy user key (sk-<20>T3BlbkFJ<20+>). Token-boundary anchored so benign sk- prefixes
   // in identifiers (e.g. sk-None-short) don't fire without the watermark present.
-  ['openai',            { regex: /(?<![A-Za-z0-9_-])sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20,}/g,                    severity: 'critical' }],
-  ['huggingface',    { regex: /hf_[a-zA-Z0-9]{34,}/g,                                           severity: 'critical' }],
-  ['replicate',      { regex: /r8_[a-zA-Z0-9]{32}/g,                                            severity: 'critical' }],
+  ['openai',            { regex: /(?<![A-Za-z0-9_-])sk-[a-zA-Z0-9]{20}T3BlbkFJ[a-zA-Z0-9]{20,}/g,                    severity: 'critical', valueBearing: true }],
+  ['huggingface',    { regex: /hf_[a-zA-Z0-9]{34,}/g,                                           severity: 'critical', valueBearing: true }],
+  ['replicate',      { regex: /r8_[a-zA-Z0-9]{32}/g,                                            severity: 'critical', valueBearing: true }],
   // Post-2023 AI provider keys. The product's stated wedge is AI-assisted
   // coding, so these carry the same weight as the OpenAI/Anthropic rules.
   // Every one is prefix-anchored with a fixed length, so no entropy gate is
   // needed (same precision profile as `ghp_` / `hf_`).
-  ['groq',           { regex: /(?<![A-Za-z0-9_-])gsk_[a-zA-Z0-9]{52}/g,                          severity: 'critical' }],
-  ['openrouter',     { regex: /sk-or-v1-[a-f0-9]{64}/g,                                          severity: 'critical' }],
-  ['xai',            { regex: /(?<![A-Za-z0-9_-])xai-[a-zA-Z0-9]{80}/g,                          severity: 'critical' }],
-  ['perplexity',     { regex: /(?<![A-Za-z0-9_-])pplx-[a-zA-Z0-9]{40,}/g,                        severity: 'critical' }],
-  ['mistral',        { regex: /(?:mistral_api_key|MISTRAL_API_KEY)\s*[=:]\s*["']?([a-zA-Z0-9]{32})/g, severity: 'critical' }],
-  ['together-ai',    { regex: /(?:together_api_key|TOGETHER_API_KEY)\s*[=:]\s*["']?([a-f0-9]{64})/g,  severity: 'critical' }],
-  ['fireworks-ai',   { regex: /(?<![A-Za-z0-9_-])fw_[a-zA-Z0-9]{24,}/g,                          severity: 'critical' }],
-  ['langsmith',      { regex: /lsv2_(?:pt|sk)_[a-f0-9]{32}_[a-f0-9]{10}/g,                       severity: 'critical' }],
-  ['deepseek',       { regex: /(?:deepseek_api_key|DEEPSEEK_API_KEY)\s*[=:]\s*["']?(sk-[a-f0-9]{32})/g, severity: 'critical' }],
+  ['groq',           { regex: /(?<![A-Za-z0-9_-])gsk_[a-zA-Z0-9]{52}/g,                          severity: 'critical', valueBearing: true }],
+  ['openrouter',     { regex: /sk-or-v1-[a-f0-9]{64}/g,                                          severity: 'critical', valueBearing: true }],
+  ['xai',            { regex: /(?<![A-Za-z0-9_-])xai-[a-zA-Z0-9]{80}/g,                          severity: 'critical', valueBearing: true }],
+  ['perplexity',     { regex: /(?<![A-Za-z0-9_-])pplx-[a-zA-Z0-9]{40,}/g,                        severity: 'critical', valueBearing: true }],
+  ['mistral',        { regex: /(?:mistral_api_key|MISTRAL_API_KEY)\s*[=:]\s*["']?([a-zA-Z0-9]{32})/g, severity: 'critical', valueBearing: true }],
+  ['together-ai',    { regex: /(?:together_api_key|TOGETHER_API_KEY)\s*[=:]\s*["']?([a-f0-9]{64})/g,  severity: 'critical', valueBearing: true }],
+  ['fireworks-ai',   { regex: /(?<![A-Za-z0-9_-])fw_[a-zA-Z0-9]{24,}/g,                          severity: 'critical', valueBearing: true }],
+  ['langsmith',      { regex: /lsv2_(?:pt|sk)_[a-f0-9]{32}_[a-f0-9]{10}/g,                       severity: 'critical', valueBearing: true }],
+  ['deepseek',       { regex: /(?:deepseek_api_key|DEEPSEEK_API_KEY)\s*[=:]\s*["']?(sk-[a-f0-9]{32})/g, severity: 'critical', valueBearing: true }],
 
   // --- Payment processors ---
   // NOTE: `sk_live_` / `sk_test_` are not unique to Stripe -- Clerk uses the
@@ -99,17 +121,19 @@ const BUILTIN_PATTERNS: ReadonlyMap<string, PatternEntry> = new Map([
   // correct (it IS a live secret key); only the vendor label may be wrong. The
   // id is kept as-is because baseline fingerprints include the rule id and
   // renaming it would silently invalidate every existing baseline entry.
-  ['stripe',         { regex: /sk_live_[a-zA-Z0-9]{24,}/g,                                      severity: 'critical' }],
-  ['stripe-test',    { regex: /sk_test_[a-zA-Z0-9]{24,}/g,                                      severity: 'high' }],
-  ['paypal',         { regex: /access_token\$production\$[a-zA-Z0-9]{20,}/g,                    severity: 'critical' }],
+  ['stripe',         { regex: /sk_live_[a-zA-Z0-9]{24,}/g,                                      severity: 'critical', valueBearing: true }],
+  ['stripe-test',    { regex: /sk_test_[a-zA-Z0-9]{24,}/g,                                      severity: 'high', valueBearing: true }],
+  ['paypal',         { regex: /access_token\$production\$[a-zA-Z0-9]{20,}/g,                    severity: 'critical', valueBearing: true }],
 
   // --- Cloud providers ---
-  ['aws-access',          { regex: /AKIA[0-9A-Z]{16}/g,                                          severity: 'critical' }],
+  ['aws-access',          { regex: /AKIA[0-9A-Z]{16}/g,                                          severity: 'critical', valueBearing: true }],
   // Context-anchored AWS secret: only flags values that appear on the same
   // line as the canonical env-var / config-key name.
-  ['aws-secret-context',  { regex: /(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?([a-zA-Z0-9/+]{40})/gi, severity: 'critical' }],
-  ['gcp-service-account', { regex: /"type":\s*"service_account"/g,                               severity: 'critical' }],
-  ['gcp-api-key',         { regex: /AIza[a-zA-Z0-9_-]{35}/g,                                    severity: 'critical' }],
+  ['aws-secret-context',  { regex: /(?:aws_secret_access_key|AWS_SECRET_ACCESS_KEY)\s*[=:]\s*["']?([a-zA-Z0-9/+]{40})/gi, severity: 'critical', valueBearing: true }],
+  // Header-only: the match is the fixed JSON type field that names a service
+  // account, not the key, so it is not value-bearing.
+  ['gcp-service-account', { regex: /"type":\s*"service_account"/g,                               severity: 'critical', valueBearing: false }],
+  ['gcp-api-key',         { regex: /AIza[a-zA-Z0-9_-]{35}/g,                                    severity: 'critical', valueBearing: true }],
   // OAuth 2.0 client ID, not a secret: Google documents these as safe for
   // client-side / public embedding (only the paired client *secret* is
   // sensitive). Kept at low severity for visibility, not blocking.
@@ -118,8 +142,8 @@ const BUILTIN_PATTERNS: ReadonlyMap<string, PatternEntry> = new Map([
   // prefix is a short project number, well under 64 digits. Measured: the
   // unbounded form took 16.6s on a 200k-digit run (quadratic); bounded it is
   // linear.
-  ['gcp-oauth',           { regex: /[0-9]{1,64}-[a-zA-Z0-9_]{32}\.apps\.googleusercontent\.com/g, severity: 'low' }],
-  ['azure-storage',       { regex: /DefaultEndpointsProtocol=https;AccountName=[^;]+;AccountKey=[A-Za-z0-9+/=]{20,}/g, severity: 'critical' }],
+  ['gcp-oauth',           { regex: /[0-9]{1,64}-[a-zA-Z0-9_]{32}\.apps\.googleusercontent\.com/g, severity: 'low', valueBearing: true }],
+  ['azure-storage',       { regex: /DefaultEndpointsProtocol=https;AccountName=[^;]+;AccountKey=[A-Za-z0-9+/=]{20,}/g, severity: 'critical', valueBearing: true }],
 
   // --- Database connection strings ---
   //
@@ -132,58 +156,79 @@ const BUILTIN_PATTERNS: ReadonlyMap<string, PatternEntry> = new Map([
   // maximum (user/password/host 256, port 8 digits, path 1024) caps the
   // per-start work and makes all four linear; no real DSN comes close to these
   // limits.
-  ['postgresql-url', { regex: /postgres(?:ql)?:\/\/[^:@\s]{1,256}:[^@\s]{1,256}@[^:\s/]{1,256}(?::\d{1,8})?\/\S{1,1024}/g, severity: 'critical', connectionString: true }],
-  ['mysql-url',      { regex: /mysql:\/\/[^:@\s]{1,256}:[^@\s]{1,256}@[^:\s/]{1,256}(?::\d{1,8})?\/\S{1,1024}/g,            severity: 'critical', connectionString: true }],
-  ['mongodb-url',    { regex: /mongodb(?:\+srv)?:\/\/[^:@\s]{1,256}:[^@\s]{1,256}@[^:\s/]{1,256}(?::\d{1,8})?/g,            severity: 'critical', connectionString: true }],
-  ['redis-url',      { regex: /rediss?:\/\/[^:@\s]{1,256}:[^@\s]{1,256}@[^:\s/]{1,256}(?::\d{1,8})/g,                       severity: 'critical', connectionString: true }],
+  //
+  // The path capture of the postgres and mysql rules also stops before a scheme separator (`scheme://`), so a
+  // first URL that a placeholder check declines (an empty user and a masked password) cannot swallow a second
+  // URL written in its query or path, which the scan then reads on its own.
+  // The path capture of the postgres and mysql rules ends at the first character
+  // that cannot be part of the URL in the shapes found in code and config (a
+  // quote, backtick, comma, semicolon, closing brace, bracket or paren, a less-
+  // than, greater-than or pipe sign, a backslash, or whitespace; they delimit the URL in XML, HTML, tables and escaped
+  // strings such as an `\n` between two lines, and a path holding one unencoded is cut short there, the credential before
+  // it still reported). The placeholder check runs against this match, so it has to be the URL
+  // alone: neither the text after it (the next JSON key or env entry) nor a credential-less URL before it may skip a real DSN,
+  // so the user part also stops at a slash or quote and the password part at a double quote, backtick or "://", in all four
+  // rules (a single quote is legal unencoded in URL userinfo, so the password keeps it; the cost is that a single-quoted
+  // credential-less URL can be joined to an at sign in a later single-quoted value on the same line): no
+  // position in the password may start the scheme separator (a per-character lookahead, so each character is consumed
+  // once), and the password may not begin with "//" (so the user/password colon is never another URL's "://"). The only
+  // "://" before the at sign is then the credential's own scheme. {0,1024} keeps a bare trailing slash before a quote.
+  //
+  // The scheme is matched in any case (`i`; a URL scheme is case-insensitive, and every other part of these regexes is a
+  // negated class or a digit run, which the flag does not change). The redis port is optional; without one the host
+  // ends at the same delimiters as the postgres path, so the next JSON value or env entry is not read as part of it.
+  ['postgresql-url', { regex: /postgres(?:ql)?:\/\/[^:@\s/"'`]{0,256}:(?!\/\/)(?:(?!:\/\/)[^@\s"`]){1,256}@[^:\s/]{1,256}(?::\d{1,8})?\/(?:(?![a-z][a-z0-9+.-]{0,15}:\/\/)[^\s"'`,;}\])<>|\\]){0,1024}/gi, severity: 'critical', connectionString: true, valueBearing: true }],
+  ['mysql-url',{ regex: /mysql:\/\/[^:@\s/"'`]{0,256}:(?!\/\/)(?:(?!:\/\/)[^@\s"`]){1,256}@[^:\s/]{1,256}(?::\d{1,8})?\/(?:(?![a-z][a-z0-9+.-]{0,15}:\/\/)[^\s"'`,;}\])<>|\\]){0,1024}/gi,            severity: 'critical', connectionString: true, valueBearing: true }],
+  ['mongodb-url',    { regex: /mongodb(?:\+srv)?:\/\/[^:@\s/"'`]{0,256}:(?!\/\/)(?:(?!:\/\/)[^@\s"`]){1,256}@[^:\s/]{1,256}(?::\d{1,8})?/gi,            severity: 'critical', connectionString: true, valueBearing: true }],
+  ['redis-url',      { regex: /rediss?:\/\/[^:@\s/"'`]{0,256}:(?!\/\/)(?:(?!:\/\/)[^@\s"`]){1,256}@[^:\s/"'`,;}\])<>|\\]{1,256}(?::\d{1,8})?/gi,      severity: 'critical', connectionString: true, valueBearing: true }],
 
   // --- Source control tokens ---
-  ['github-token',   { regex: /gh[pousor]_[a-zA-Z0-9]{36}/g,                                    severity: 'critical' }],
-  ['github-pat',     { regex: /github_pat_[a-zA-Z0-9_]{82}/g,                                   severity: 'critical' }],
-  ['gitlab-token',   { regex: /glpat-[a-zA-Z0-9_-]{20}/g,                                       severity: 'critical' }],
-  ['bitbucket-token',{ regex: /BBDC-[a-zA-Z0-9_-]{40}/g,                                        severity: 'critical' }],
+  ['github-token',   { regex: /gh[pousor]_[a-zA-Z0-9]{36}/g,                                    severity: 'critical', valueBearing: true }],
+  ['github-pat',     { regex: /github_pat_[a-zA-Z0-9_]{82}/g,                                   severity: 'critical', valueBearing: true }],
+  ['gitlab-token',   { regex: /glpat-[a-zA-Z0-9_-]{20}/g,                                       severity: 'critical', valueBearing: true }],
+  ['bitbucket-token',{ regex: /BBDC-[a-zA-Z0-9_-]{40}/g,                                        severity: 'critical', valueBearing: true }],
 
   // --- Communication platforms ---
-  ['slack-webhook',  { regex: /hooks\.slack\.com\/services\/[A-Z0-9]{9,}\/[A-Z0-9]{9,}\/[a-zA-Z0-9]{20,}/g, severity: 'critical' }],
-  ['slack-token',    { regex: /xox[baprs]-[a-zA-Z0-9-]{10,}/g,                                  severity: 'critical' }],
-  ['discord-webhook',{ regex: /discord\.com\/api\/webhooks\/[0-9]{17,20}\/[a-zA-Z0-9_-]{60,}/g, severity: 'critical' }],
+  ['slack-webhook',  { regex: /hooks\.slack\.com\/services\/[A-Z0-9]{9,}\/[A-Z0-9]{9,}\/[a-zA-Z0-9]{20,}/g, severity: 'critical', valueBearing: true }],
+  ['slack-token',    { regex: /xox[baprs]-[a-zA-Z0-9-]{10,}/g,                                  severity: 'critical', valueBearing: true }],
+  ['discord-webhook',{ regex: /discord\.com\/api\/webhooks\/[0-9]{17,20}\/[a-zA-Z0-9_-]{60,}/g, severity: 'critical', valueBearing: true }],
 
   // --- Email / messaging services ---
-  ['sendgrid-api',   { regex: /SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}/g,                     severity: 'critical' }],
+  ['sendgrid-api',   { regex: /SG\.[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}/g,                     severity: 'critical', valueBearing: true }],
   // `re_` is a short prefix that also occurs mid-identifier (e.g. a long Go
   // test name yields a `re_<camelCase>` substring). Anchor to a token boundary
   // so only standalone `re_<key>` tokens match, and entropy-gate to drop
   // low-entropy identifiers while keeping random Resend keys.
-  ['resend-api',     { regex: /(?<![A-Za-z0-9_])re_[a-zA-Z0-9]{32,}/g,                            severity: 'critical', minEntropy: 3.5 }],
-  ['mailgun-api',    { regex: /key-[a-zA-Z0-9]{32}/g,                                            severity: 'critical', minEntropy: 3.5 }],
+  ['resend-api',     { regex: /(?<![A-Za-z0-9_])re_[a-zA-Z0-9]{32,}/g,                            severity: 'critical', minEntropy: 3.5, valueBearing: true }],
+  ['mailgun-api',    { regex: /key-[a-zA-Z0-9]{32}/g,                                            severity: 'critical', minEntropy: 3.5, valueBearing: true }],
 
   // --- Package managers ---
-  ['npm-token',      { regex: /npm_[a-zA-Z0-9]{36}/g,                                            severity: 'critical' }],
+  ['npm-token',      { regex: /npm_[a-zA-Z0-9]{36}/g,                                            severity: 'critical', valueBearing: true }],
 
   // --- Backend / infra platforms ---
-  ['supabase-token',   { regex: /(?<![A-Za-z0-9_-])sbp_[a-f0-9]{40}/g,                          severity: 'critical' }],
-  ['supabase-secret',  { regex: /(?<![A-Za-z0-9_-])sb_secret_[a-zA-Z0-9_-]{20,}/g,              severity: 'critical' }],
-  ['vercel-blob',      { regex: /vercel_blob_rw_[a-zA-Z0-9]{20,}_[a-zA-Z0-9]{20,}/g,            severity: 'critical' }],
-  ['planetscale',      { regex: /pscale_(?:tkn|pw)_[a-zA-Z0-9_-]{32,}/g,                        severity: 'critical' }],
-  ['doppler-token',    { regex: /dp\.(?:pt|st|sa|scim|audit)\.[a-zA-Z0-9]{40,}/g,               severity: 'critical' }],
-  ['databricks-token', { regex: /(?<![A-Za-z0-9_-])dapi[a-f0-9]{32}/g,                          severity: 'critical' }],
-  ['cloudflare-token', { regex: /(?:cloudflare_api_token|CLOUDFLARE_API_TOKEN)\s*[=:]\s*["']?([a-zA-Z0-9_-]{40})/g, severity: 'critical' }],
+  ['supabase-token',   { regex: /(?<![A-Za-z0-9_-])sbp_[a-f0-9]{40}/g,                          severity: 'critical', valueBearing: true }],
+  ['supabase-secret',  { regex: /(?<![A-Za-z0-9_-])sb_secret_[a-zA-Z0-9_-]{20,}/g,              severity: 'critical', valueBearing: true }],
+  ['vercel-blob',      { regex: /vercel_blob_rw_[a-zA-Z0-9]{20,}_[a-zA-Z0-9]{20,}/g,            severity: 'critical', valueBearing: true }],
+  ['planetscale',      { regex: /pscale_(?:tkn|pw)_[a-zA-Z0-9_-]{32,}/g,                        severity: 'critical', valueBearing: true }],
+  ['doppler-token',    { regex: /dp\.(?:pt|st|sa|scim|audit)\.[a-zA-Z0-9]{40,}/g,               severity: 'critical', valueBearing: true }],
+  ['databricks-token', { regex: /(?<![A-Za-z0-9_-])dapi[a-f0-9]{32}/g,                          severity: 'critical', valueBearing: true }],
+  ['cloudflare-token', { regex: /(?:cloudflare_api_token|CLOUDFLARE_API_TOKEN)\s*[=:]\s*["']?([a-zA-Z0-9_-]{40})/g, severity: 'critical', valueBearing: true }],
 
   // --- SaaS / productivity ---
-  ['notion-token',   { regex: /(?<![A-Za-z0-9_-])(?:ntn_[a-zA-Z0-9]{40,}|secret_[a-zA-Z0-9]{43})/g, severity: 'critical' }],
-  ['airtable-pat',   { regex: /(?<![A-Za-z0-9_-])pat[a-zA-Z0-9]{14}\.[a-f0-9]{64}/g,            severity: 'critical' }],
-  ['figma-token',    { regex: /(?<![A-Za-z0-9_-])figd_[a-zA-Z0-9_-]{40,}/g,                     severity: 'critical' }],
+  ['notion-token',   { regex: /(?<![A-Za-z0-9_-])(?:ntn_[a-zA-Z0-9]{40,}|secret_[a-zA-Z0-9]{43})/g, severity: 'critical', valueBearing: true }],
+  ['airtable-pat',   { regex: /(?<![A-Za-z0-9_-])pat[a-zA-Z0-9]{14}\.[a-f0-9]{64}/g,            severity: 'critical', valueBearing: true }],
+  ['figma-token',    { regex: /(?<![A-Za-z0-9_-])figd_[a-zA-Z0-9_-]{40,}/g,                     severity: 'critical', valueBearing: true }],
 
   // --- Monitoring ---
-  ['newrelic-api',   { regex: /NRAK-[a-zA-Z0-9]{26}/g,                                          severity: 'critical' }],
+  ['newrelic-api',   { regex: /NRAK-[a-zA-Z0-9]{26}/g,                                          severity: 'critical', valueBearing: true }],
   // A Sentry DSN is designed to be embedded in client-side bundles -- the
   // public key it carries only permits event ingestion, not data read. Kept at
   // `low` for visibility under the same policy as `gcp-oauth`: real, but not a
   // credential leak worth blocking a commit over.
-  ['sentry-dsn',     { regex: /https:\/\/[a-f0-9]{32}@o\d+\.ingest\.(?:[a-z]{2}\.)?sentry\.io\/\d+/g, severity: 'low' }],
+  ['sentry-dsn',     { regex: /https:\/\/[a-f0-9]{32}@o\d+\.ingest\.(?:[a-z]{2}\.)?sentry\.io\/\d+/g, severity: 'low', valueBearing: true }],
 
   // --- E-commerce ---
-  ['shopify-admin',  { regex: /shp(?:ss|at|ca)_[a-zA-Z0-9]{32}/g,                               severity: 'critical' }],
+  ['shopify-admin',  { regex: /shp(?:ss|at|ca)_[a-zA-Z0-9]{32}/g,                               severity: 'critical', valueBearing: true }],
 
   // --- Keys and auth tokens ---
   // The algorithm prefix is optional. `-----BEGIN PRIVATE KEY-----` (PKCS#8)
@@ -205,7 +250,7 @@ const BUILTIN_PATTERNS: ReadonlyMap<string, PatternEntry> = new Map([
   // manufactured the match by deleting " BLOCK" from the header. It is a fixed
   // optional literal with no quantifier, so it adds no backtracking (measured
   // alongside the other bounds).
-  ['ssh-private-key',{ regex: /-----BEGIN (?:[A-Z0-9]+(?: [A-Z0-9]+)? )?PRIVATE KEY(?: BLOCK)?-----/g, severity: 'critical' }],
+  ['ssh-private-key',{ regex: /-----BEGIN (?:[A-Z0-9]+(?: [A-Z0-9]+)? )?PRIVATE KEY(?: BLOCK)?-----/g, severity: 'critical', valueBearing: false }],
   // Each base64url segment is bounded, and the `eyJ` prefix is token-boundary
   // anchored. Both are needed and they fix different halves of the same cost:
   //
@@ -221,17 +266,17 @@ const BUILTIN_PATTERNS: ReadonlyMap<string, PatternEntry> = new Map([
   // 4096 per segment is deliberately generous so a real token with fat claims
   // stays detected; a JWT glued directly to preceding word characters is not a
   // standalone token reference, the same rule eight other entries here apply.
-  ['jwt-token',      { regex: /(?<![A-Za-z0-9_-])eyJ[a-zA-Z0-9_-]{1,4096}\.[a-zA-Z0-9_-]{1,4096}\.[a-zA-Z0-9_-]{1,4096}/g, severity: 'high' }],
+  ['jwt-token',      { regex: /(?<![A-Za-z0-9_-])eyJ[a-zA-Z0-9_-]{1,4096}\.[a-zA-Z0-9_-]{1,4096}\.[a-zA-Z0-9_-]{1,4096}/g, severity: 'high', valueBearing: true }],
 
   // Generic patterns -- entropy-gated AND placeholder-filtered (aggressive) to
   // suppress false positives on documentation samples and unit-test fixtures.
-  ['bearer-token',   { regex: /Bearer [a-zA-Z0-9_-]{20,}/g,                                     severity: 'high',   minEntropy: 3.5, aggressivePlaceholder: true }],
-  ['api-key-generic',{ regex: /api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_-]{20,})/gi,         severity: 'high',   minEntropy: 3.5, aggressivePlaceholder: true }],
-  ['secret-generic', { regex: /secret["']?\s*[:=]\s*["']?([a-zA-Z0-9_-]{20,})/gi,               severity: 'high',   minEntropy: 3.5, aggressivePlaceholder: true }],
+  ['bearer-token',   { regex: /Bearer [a-zA-Z0-9_-]{20,}/g,                                     severity: 'high',   minEntropy: 3.5, aggressivePlaceholder: true, valueBearing: true }],
+  ['api-key-generic',{ regex: /api[_-]?key["']?\s*[:=]\s*["']?([a-zA-Z0-9_-]{20,})/gi,         severity: 'high',   minEntropy: 3.5, aggressivePlaceholder: true, valueBearing: true }],
+  ['secret-generic', { regex: /secret["']?\s*[:=]\s*["']?([a-zA-Z0-9_-]{20,})/gi,               severity: 'high',   minEntropy: 3.5, aggressivePlaceholder: true, valueBearing: true }],
   // Negative lookbehind prevents matching when `password` is a suffix of a
   // compound identifier (e.g. `email-reset-password`, `changePassword`).
   // Only standalone assignments trigger -- `password =`, `password:`, etc.
-  ['password-in-code',{ regex: /(?<![a-zA-Z0-9_-])password["']?\s*[:=]\s*["']([a-zA-Z0-9_\-!@#$%^&*]{12,})/gi, severity: 'high', minEntropy: 3.2, aggressivePlaceholder: true }],
+  ['password-in-code',{ regex: /(?<![a-zA-Z0-9_-])password["']?\s*[:=]\s*["']([a-zA-Z0-9_\-!@#$%^&*]{12,})/gi, severity: 'high', minEntropy: 3.2, aggressivePlaceholder: true, valueBearing: true }],
 ]);
 
 /**
@@ -307,6 +352,12 @@ const HUMAN_CHOSEN_VALUE_IDS = new Set([
  * scanning many files can reuse one, or pass a fresh one per file to attribute
  * line numbers to that file.
  */
+/** A placeholder the scanner declined. Count and 1-based lines. No value. */
+export interface PlaceholderSkipHits {
+  count: number;
+  lines: number[];
+}
+
 export interface IgnoreDirectiveHits {
   /** Findings suppressed by an inline ignore directive (post-dedupe). */
   count: number;
@@ -357,6 +408,8 @@ export interface BuiltinPatternDocEntry {
   minEntropy?: number;
   regexSource: string;
   regexFlags: string;
+  /** See {@link PatternEntry.valueBearing}. */
+  valueBearing: boolean;
 }
 
 /** Stable insertion order of {@link BUILTIN_PATTERNS}. */
@@ -364,6 +417,7 @@ export function getBuiltinPatternDocEntries(): BuiltinPatternDocEntry[] {
   return [...BUILTIN_PATTERNS.entries()].map(([id, entry]) => ({
     id,
     severity: entry.severity,
+    valueBearing: entry.valueBearing,
     ...(entry.minEntropy !== undefined ? { minEntropy: entry.minEntropy } : {}),
     regexSource: entry.regex.source,
     regexFlags: entry.regex.flags,
@@ -451,8 +505,12 @@ export class SecretScanner {
           this.patterns.set(ep.id, {
             regex: new RegExp(ep.regex, 'g'),
             severity: ep.severity,
+            // vault-guard cannot know what a user pattern captures, so it is
+            // never trusted to identify one particular secret.
+            valueBearing: false,
             ...(ep.min_entropy !== undefined ? { minEntropy: ep.min_entropy } : {}),
           });
+          this.extraPatternIds.add(ep.id);
         } catch (e) {
           this.extraPatternRejections.push({
             id: ep.id,
@@ -477,23 +535,55 @@ export class SecretScanner {
     detail: string;
   }> = [];
 
+  /** Ids defined by the config's `extra_patterns`, including one that replaced a built-in. */
+  private readonly extraPatternIds = new Set<string>();
+
+  /**
+   * True for a built-in rule that keeps its severity in a test path: the
+   * vendor- and context-anchored ones (see {@link isVendorAnchoredRule}). A
+   * rule the project's config defines is never one, whatever its id.
+   */
+  isProviderFormatRule(ruleId: string): boolean {
+    return BUILTIN_PATTERNS.has(ruleId) && !this.extraPatternIds.has(ruleId) && isVendorAnchoredRule(ruleId);
+  }
+
   /** Number of built-in + extra patterns active after config (severity "off" removes rules). */
   getActivePatternCount(): number {
     return this.patterns.size;
   }
 
   /**
+   * Whether a rule, as this scanner's CURRENT rule table defines it, is
+   * value-bearing. The baseline reader asks this rather than looking at the
+   * shape of a stored entry, so an entry can never pick its own matching
+   * kind. An unknown rule is not value-bearing, which is the fail-closed side:
+   * it needs the stricter positional-plus-file-digest match.
+   */
+  isValueBearing(ruleId: string): boolean {
+    return this.patterns.get(ruleId)?.valueBearing === true;
+  }
+
+  /**
    * Scan a file and return deduplicated, ignore-directive-filtered matches.
    */
-  scan(filePath: string, opts?: { ignoreHits?: IgnoreDirectiveHits }): SecretMatch[] {
+  scan(
+    filePath: string,
+    opts?: { ignoreHits?: IgnoreDirectiveHits; placeholderSkips?: PlaceholderSkipHits; pathRoot?: string },
+  ): SecretMatch[] {
     if (!fs.existsSync(filePath)) return [];
-    const content = fs.readFileSync(filePath, 'utf-8');
+    const content = decodeTextBuffer(fs.readFileSync(filePath));
     // Path-aware severity is applied here (not in scanContent) because it needs
     // the file path. scanContent callers that know the path (scanTextFile*)
     // apply it themselves, so this does not double-apply.
     return applyPathAwareSeverity(
-      this.scanContent(content, { filePath, ignoreHits: opts?.ignoreHits }),
+      this.scanContent(content, {
+        filePath,
+        ignoreHits: opts?.ignoreHits,
+        placeholderSkips: opts?.placeholderSkips,
+        pathRoot: opts?.pathRoot,
+      }),
       filePath,
+      opts?.pathRoot,
     );
   }
 
@@ -510,7 +600,7 @@ export class SecretScanner {
    */
   scanContent(
     content: string,
-    opts?: { filePath?: string; ignoreHits?: IgnoreDirectiveHits },
+    opts?: { filePath?: string; ignoreHits?: IgnoreDirectiveHits; placeholderSkips?: PlaceholderSkipHits; pathRoot?: string },
   ): SecretMatch[] {
     const lineIndex = this.buildLineIndex(content);
     const ignoredLines = this.parseIgnoreDirectives(content, lineIndex);
@@ -521,6 +611,9 @@ export class SecretScanner {
     // path allocates nothing extra. Deduped alongside `raw` below so the count
     // is "findings hidden", matching how reported findings are counted.
     const suppressedByDirective: SecretMatch[] | null = opts?.ignoreHits ? [] : null;
+    // Placeholder declines, deduped by match offset at the end so two rules
+    // on one value count once. Recorded only when the caller asked.
+    const placeholderRaw: Array<{ line: number; offset: number }> | null = opts?.placeholderSkips ? [] : null;
 
     // Fresh `RegExp` per invocation so concurrent or interleaved `scanContent`
     // calls (e.g. across `await` in a worker pool) never share `lastIndex`.
@@ -533,7 +626,8 @@ export class SecretScanner {
     }
 
     for (const [type, entry] of patternsForRun) {
-      const { regex, severity, minEntropy, aggressivePlaceholder, connectionString } = entry;
+      const { regex, severity, minEntropy, aggressivePlaceholder, connectionString, valueBearing } =
+        entry;
       regex.lastIndex = 0;
 
       let match: RegExpExecArray | null;
@@ -564,6 +658,7 @@ export class SecretScanner {
         // `AKIAIOSFODNN7EXAMPLE`, `password: 'testPass1234'`). The aggressive
         // tier only applies to the low-precision generic patterns.
         if (isPlaceholderSecret(rawValue, { aggressive: aggressivePlaceholder === true })) {
+          this.notePlaceholderSkip(placeholderRaw, lineIndex, match.index);
           continue;
         }
 
@@ -572,6 +667,12 @@ export class SecretScanner {
         }
 
         if (GENERIC_ASSIGNMENT_IDS.has(type) && isEnvVarNameToken(rawValue)) {
+          continue;
+        }
+
+        // A short `dckr_pat_` value in API reference docs is a mashed-keyboard
+        // example, not an issued token. Generic rules only.
+        if (GENERIC_ASSIGNMENT_IDS.has(type) && isShortDockerPatExample(rawValue)) {
           continue;
         }
 
@@ -587,6 +688,7 @@ export class SecretScanner {
         // dominant FP source on real repos (docker-compose, `.env.example`,
         // test fixtures all carry `postgres://user:pass@localhost/db`).
         if (connectionString === true && isNonSecretConnectionString(fullMatch)) {
+          this.notePlaceholderSkip(placeholderRaw, lineIndex, match.index);
           continue;
         }
 
@@ -644,7 +746,13 @@ export class SecretScanner {
 
         if (
           opts?.filePath &&
-          shouldSuppressDocContextMatch(type, opts.filePath, rawValue, fullMatch, lineContent)
+          shouldSuppressDocContextMatch(
+            type,
+            contextPathFor(opts.filePath, opts.pathRoot),
+            rawValue,
+            fullMatch,
+            lineContent,
+          )
         ) {
           continue;
         }
@@ -674,7 +782,23 @@ export class SecretScanner {
           offset: match.index,
           matchLength: fullMatch.length,
           severity,
+          // Only for a rule whose match holds the secret (see
+          // PatternEntry.valueBearing): an in-process digest to compare on,
+          // and the raw text, wrapped, from which the published content
+          // fingerprint is derived lazily (value-digest.ts). Neither is
+          // written out as is.
+          ...(valueBearing ? valueFields(fullMatch) : {}),
         });
+      }
+    }
+
+    if (opts?.placeholderSkips && placeholderRaw) {
+      const seen = new Set<number>();
+      for (const hit of placeholderRaw) {
+        if (seen.has(hit.offset)) continue;
+        seen.add(hit.offset);
+        opts.placeholderSkips.count += 1;
+        opts.placeholderSkips.lines.push(hit.line);
       }
     }
 
@@ -692,12 +816,97 @@ export class SecretScanner {
 
     // Applied after dedupe so the severity ranking that resolves overlapping
     // matches sees the rules' declared severities, exactly as it did before
-    // in-file test context existed.
-    return this.applyInlineTestSeverity(
-      this.deduplicateMatches(raw),
-      content,
-      opts?.filePath,
-    );
+    // in-file test context existed. The content demotion runs after both, for
+    // the same reason, and returns what dedupe displaced from a winner it
+    // demoted (design 2026-10-17 data files, section 4.4).
+    const { kept, displaced } = this.deduplicateTracked(raw);
+    const tested = this.applyInlineTestSeverity(kept, content, opts?.filePath);
+    const demoted = this.applyContentDemotion(tested, displaced, content, opts?.filePath);
+    return this.assignGroupSlots(demoted, content);
+  }
+
+  /**
+   * The encoded-payload demotion (design 2026-10-17 data files, sections 3
+   * and 4). A match is lowered to `low`, with a record of why, only when
+   * {@link encodedPayloadDemotion} confirms all four conditions on the bytes
+   * around it. A match already at `low` is left alone and carries no record.
+   *
+   * When a demoted match had won an overlap in dedupe, every match it
+   * displaced that would NOT itself be demoted is restored at its own
+   * severity, so demoting the winner never reports less than dedupe alone
+   * did. Restored matches are deduped among themselves by the existing rule,
+   * and a restored match that overlaps a kept match that was not demoted is
+   * then dropped: the kept match always wins, so every match dedupe kept is
+   * still reported with its own rule, fingerprint and baseline identity.
+   */
+  private applyContentDemotion(
+    matches: SecretMatch[],
+    displaced: SecretMatch[][],
+    content: string,
+    filePath: string | undefined,
+  ): SecretMatch[] {
+    if (matches.length === 0) return matches;
+    let index: RunIndex | undefined;
+    const runs = (): RunIndex => (index ??= new RunIndex(content));
+    const demotable = (m: SecretMatch): Omit<ContentDemotion, 'from'> | undefined => {
+      // The cheap form of C2 first, so a copy with no payload never sweeps.
+      const before = m.offset - 1;
+      const after = m.offset + m.matchLength;
+      if (before < 0 || after >= content.length) return undefined;
+      if (!isBase64Char(content.charCodeAt(before)) || !isBase64Char(content.charCodeAt(after))) return undefined;
+      return encodedPayloadDemotion(content, m, runs());
+    };
+
+    let changed = false;
+    const out: SecretMatch[] = [];
+    const notDemoted: SecretMatch[] = [];
+    const restore: SecretMatch[] = [];
+    matches.forEach((m, i) => {
+      const record = m.severity === 'low' ? undefined : demotable(m);
+      if (record === undefined) {
+        out.push(m);
+        notDemoted.push(m);
+        return;
+      }
+      changed = true;
+      out.push({ ...m, severity: 'low', demotion: { from: m.severity as ContentDemotion['from'], ...record } });
+      for (const d of displaced[i] ?? []) {
+        if (demotable(d) === undefined) restore.push(d);
+      }
+    });
+    if (!changed) return matches;
+    if (restore.length === 0) return out;
+
+    // Restored matches get the in-file test step they would have had if kept.
+    const restored = this.applyInlineTestSeverity(restore, content, filePath);
+    const overlapsKept = (r: SecretMatch): boolean =>
+      notDemoted.some(k => r.offset < k.offset + k.matchLength && k.offset < r.offset + r.matchLength);
+    const survivors = this.deduplicateMatches(restored).filter(r => !overlapsKept(r));
+    if (survivors.length === 0) return out;
+    return [...out, ...survivors].sort((a, b) => a.offset - b.offset || a.line - b.line);
+  }
+
+  /**
+   * Set {@link SecretMatch.groupSlot} for grouping (section 5.2). The copy
+   * is classified only when one rule produced at least {@link GROUP_MIN}
+   * matches, so a clean copy, or one with a few findings, pays nothing.
+   */
+  private assignGroupSlots(matches: SecretMatch[], content: string): SecretMatch[] {
+    if (matches.length < GROUP_MIN) return matches;
+    const perRule = new Map<string, number>();
+    let enough = false;
+    for (const m of matches) {
+      const n = (perRule.get(m.type) ?? 0) + 1;
+      perRule.set(m.type, n);
+      if (n >= GROUP_MIN) enough = true;
+    }
+    if (!enough) return matches;
+    const shape = dataShape(content);
+    if (!hasSlots(shape)) return matches;
+    return matches.map(m => {
+      const slot = groupSlot(shape, content, m);
+      return slot === undefined ? m : { ...m, groupSlot: slot };
+    });
   }
 
   /**
@@ -745,6 +954,15 @@ export class SecretScanner {
    * Build an index of line-start byte offsets for O(log n) line lookup.
    * Index position 0 = start of line 1.
    */
+  private notePlaceholderSkip(
+    into: Array<{ line: number; offset: number }> | null,
+    lineIndex: number[],
+    index: number,
+  ): void {
+    if (into === null) return;
+    into.push({ line: this.lineFromIndex(lineIndex, index), offset: index });
+  }
+
   private buildLineIndex(content: string): number[] {
     const idx = [0];
     for (let i = 0; i < content.length; i++) {
@@ -814,17 +1032,28 @@ export class SecretScanner {
    * overlap.
    */
   private deduplicateMatches(matches: SecretMatch[]): SecretMatch[] {
-    if (matches.length <= 1) return matches;
+    return this.deduplicateTracked(matches).kept;
+  }
+
+  /**
+   * {@link deduplicateMatches}, also returning, for each kept match (same
+   * index), every match it displaced, directly or through a match it
+   * displaced in turn. The kept list is exactly what the plain dedupe keeps.
+   */
+  private deduplicateTracked(matches: SecretMatch[]): { kept: SecretMatch[]; displaced: SecretMatch[][] } {
+    if (matches.length <= 1) return { kept: matches, displaced: matches.map(() => []) };
 
     // Sort by start offset so we can do a linear sweep.
     const sorted = [...matches].sort((a, b) => a.offset - b.offset || a.line - b.line);
     const kept: SecretMatch[] = [];
+    const displaced: SecretMatch[][] = [];
 
     for (const candidate of sorted) {
       const cStart = candidate.offset;
       const cEnd = cStart + candidate.matchLength;
 
       let dominated = false;
+      const lost: SecretMatch[] = [];
 
       for (let i = kept.length - 1; i >= 0; i--) {
         const existing = kept[i];
@@ -843,18 +1072,24 @@ export class SecretScanner {
 
         if (candidateRank > existingRank) {
           // Candidate is more severe -- replace existing.
+          lost.push(existing, ...displaced[i]);
           kept.splice(i, 1);
+          displaced.splice(i, 1);
         } else {
           // Existing is at least as severe -- drop candidate.
           dominated = true;
+          displaced[i].push(candidate, ...lost);
           break;
         }
       }
 
-      if (!dominated) kept.push(candidate);
+      if (!dominated) {
+        kept.push(candidate);
+        displaced.push(lost);
+      }
     }
 
-    return kept;
+    return { kept, displaced };
   }
 
   /**

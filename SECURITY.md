@@ -4,7 +4,12 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.x     | :white_check_mark: |
+| 1.15.x  | :white_check_mark: |
+| < 1.15  | :x:                |
+
+The latest published minor is supported; earlier minors are not patched.
+See [docs/release/stability-policy.md](./docs/release/stability-policy.md)
+for what a version number promises.
 
 ## Reporting a vulnerability
 

@@ -9,7 +9,7 @@ inputs:
   version:
     description: |
       The exact version of `@vaultcompass/vault-guard` to install, such as
-      `1.8.0`. Validated against
+      `1.15.5`. Validated against
       `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`, and the default is
       the SCANNER version this action tag shipped with, which is not always the
       same number as the tag: an action-only release moves the tag and leaves
@@ -40,7 +40,7 @@ inputs:
       request is not the place to widen a pattern for the convenience of
       testing one.
     required: false
-    default: 1.8.0
+    default: 1.15.5
   path:
     description: |
       Path to scan, relative to the workspace root. Must be 1..256 characters
@@ -114,10 +114,14 @@ outputs:
   results-file:
     description: |
       Absolute path to the written results file, or empty when the scan wrote
-      nothing at all. Exit 2 means vault-guard could not establish something it
-      needed and never produced a document, and handing that empty file to
+      nothing at all. Some exit-2 runs (a trust base or config that could not be
+      read) never produce a document, and handing that empty file to
       `upload-sarif` fails the job with a parse error that buries the real
-      cause. Guard a chained upload on this output being non-empty.
+      cause. An incomplete scan (a file it did not scan) also exits 2 but does
+      write a document, covering only the files that were scanned, with the
+      SARIF invocation marked executionSuccessful false. Guard a chained upload
+      on this output being non-empty and on exit-code not being 2; see
+      docs/GITHUB_ACTION.md.
     value: ${{ steps.run.outputs.results_file }}
   exit-code:
     description: vault-guard's own exit code (0 clean, 1 findings at or above the gate, 2 could not run)
@@ -129,7 +133,7 @@ runs:
     # Consumers must run `actions/checkout` on their repository *before* this action.
 
     - name: Setup Node.js
-      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: '22'
 
@@ -265,8 +269,8 @@ runs:
         # event where the workflow file is written by the side under judgment,
         # is refused.
         #
-        # A SEPARATE CONSTANT FROM VG_MIN_*, and they are the same number today.
-        # They mean different things. VG_MIN_* is FLAG COMPATIBILITY: the oldest
+        # A SEPARATE CONSTANT FROM VG_MIN_*, and they are different numbers
+        # (the floor is older than the tag scanner). They mean different things. VG_MIN_* is FLAG COMPATIBILITY: the oldest
         # scanner that understands the arguments this tag passes, raised in the
         # commit that starts passing a newer flag. VG_TAG_SCANNER is THE TESTED
         # SCANNER THIS TAG SHIPS, which moves with the published packages. One
@@ -291,8 +295,8 @@ runs:
         # file to end in a 40-character sha, and it cannot tell prose from a
         # step.)
         VG_TAG_SCANNER_MAJOR=1
-        VG_TAG_SCANNER_MINOR=8
-        VG_TAG_SCANNER_PATCH=0
+        VG_TAG_SCANNER_MINOR=15
+        VG_TAG_SCANNER_PATCH=5
         VG_TAG_SCANNER="${VG_TAG_SCANNER_MAJOR}.${VG_TAG_SCANNER_MINOR}.${VG_TAG_SCANNER_PATCH}"
 
         # GITHUB_BASE_REF being non-empty IS the pull-request test, and it is the
@@ -753,8 +757,8 @@ runs:
         # PHYSICAL, via `pwd -P`, and that is not tidiness. vault-guard resolves
         # the pull-request file set against its own process cwd, which node
         # reports resolved; bash's `cd` keeps the LOGICAL path. Hand it a
-        # logical `/var/...` scan target while its cwd reads `/private/var/...`
-        # and every file in the head tree falls outside the target by
+        # logical `/var/...` scan target while its cwd reads as that path under
+        # `/private`, and every file in the head tree falls outside the target by
         # path.relative, so the run scans ZERO files and reports a clean result
         # over nothing. Found by bench/action-install.cjs on a macOS temp
         # directory, where /var is a symlink; it would be silent on a Linux
@@ -921,9 +925,11 @@ runs:
         echo "exit_code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
 
         # Exit 2 is excluded here, and that exclusion is the whole point of the
-        # condition. The scanner's reachable exit-2 paths -- an unresolvable
+        # condition. Some of the scanner's exit-2 paths -- an unresolvable
         # trust base, a scan target outside the base repo -- write to stderr and
-        # no report, so they land in this branch too, and the generic message
+        # no report, so they land in this branch too. (An incomplete scan, one
+        # that did not scan every file, exits 2 WITH a report, which then covers
+        # only the files that were scanned.) For the no-report ones the generic message
         # below would tell someone whose real problem is a missing
         # `fetch-depth: 0` to go and check their `version` input. The scanner
         # already said what happened; the arm at the bottom of the case names
@@ -943,7 +949,7 @@ runs:
             exit 1
             ;;
           2)
-            printf '::error::vault-guard could not complete its checks (exit 2): an unresolvable trust base, a base config that fails validation, or a file it could not read. This is not a clean scan.\n'
+            printf '::error::vault-guard could not complete its checks (exit 2): an unresolvable trust base, a base config that fails validation, or a file it did not scan (unreadable, over the 32 MiB limit, over the per-file time budget, a tracked file missing on disk, or a named target that does not exist). The log above names each file and the ignore.paths entry that would declare it; on a pull request that entry is read from the base ref. This is not a clean scan.\n'
             exit 2
             ;;
           *)

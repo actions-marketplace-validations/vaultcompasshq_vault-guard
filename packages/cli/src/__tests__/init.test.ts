@@ -77,6 +77,21 @@ describe('vault-guard init', () => {
     expect(parsed.ignore.patterns).toContain('bench/fixtures/**');
   });
 
+  it('prints a one-line baseline hint and never writes a baseline', async () => {
+    const lines: string[] = [];
+    const spy = jest.spyOn(console, 'log').mockImplementation((...a: unknown[]) => {
+      lines.push(a.map(String).join(' '));
+    });
+    try {
+      expect(await initCommand({ cwd: testDir })).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+    const hint = lines.filter(l => l.includes('vault-guard baseline'));
+    expect(hint).toHaveLength(1);
+    expect(fs.existsSync(path.join(testDir, '.vault-guard.baseline.json'))).toBe(false);
+  });
+
   it('creates managed files and manifest on first run', async () => {
     const code = await initCommand({ cwd: testDir });
     expect(code).toBe(0);
@@ -125,12 +140,94 @@ describe('vault-guard init', () => {
     expect(hook.isInstalled({ cwd: testDir, manager: 'native' })).toBe(false);
   });
 
+  it('revert refuses with exit 1 when lines were added to the hook init wrote, names the hook, and removes nothing', async () => {
+    expect(await initCommand({ cwd: testDir })).toBe(0);
+    const hookFile = path.join(testDir, 'hooks', 'pre-commit');
+    const edited = `${fs.readFileSync(hookFile, 'utf-8')}# team addition\nnpm run lint-staged\n`;
+    fs.writeFileSync(hookFile, edited);
+
+    const errors: string[] = [];
+    const spy = jest.spyOn(console, 'error').mockImplementation((...a: unknown[]) => {
+      errors.push(a.map(String).join(' '));
+    });
+    let code: number;
+    try {
+      code = await initCommand({ cwd: testDir, revert: true });
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(code).toBe(1);
+    expect(fs.readFileSync(hookFile, 'utf-8')).toBe(edited);
+    expect(fs.existsSync(path.join(testDir, '.vault-guard.json'))).toBe(true);
+    expect(fs.existsSync(path.join(testDir, MANIFEST_RELATIVE_PATH))).toBe(true);
+    const text = errors.join('\n');
+    expect(text).toContain('hooks/pre-commit');
+    expect(text).toContain('vault-guard did not write all of it');
+
+    const result = revertInit({ cwd: testDir });
+    expect(result.ok).toBe(false);
+    expect(result.conflicts).toEqual([
+      expect.objectContaining({ path: 'hooks/pre-commit', reason: 'hook_not_removed' }),
+    ]);
+  });
+
+  it('merges into a hook that only carries the vault-guard header line, and revert gives it back byte for byte', async () => {
+    const hookFile = path.join(testDir, 'hooks', 'pre-commit');
+    const foreign =
+      '#!/bin/sh\n# vault-guard pre-commit (installed by @vaultcompass/vault-guard)\necho "team hook ran"\n';
+    fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+    fs.writeFileSync(hookFile, foreign, { mode: 0o755 });
+
+    const plan = planInit({ cwd: testDir });
+    expect(plan.conflicts).toEqual([]);
+    expect(plan.hook?.installed).toBe(false);
+    expect(await initCommand({ cwd: testDir })).toBe(0);
+    expect(fs.readFileSync(hookFile, 'utf-8')).toContain('# --- end vault-guard ---');
+
+    expect(await initCommand({ cwd: testDir, revert: true })).toBe(0);
+    expect(fs.readFileSync(hookFile, 'utf-8')).toBe(foreign);
+  });
+
   it('revert dry-run does not delete files', async () => {
     expect(await initCommand({ cwd: testDir })).toBe(0);
     expect(await initCommand({ cwd: testDir, revert: true, dryRun: true })).toBe(0);
 
     expect(fs.existsSync(path.join(testDir, '.vault-guard.json'))).toBe(true);
     expect(fs.existsSync(path.join(testDir, MANIFEST_RELATIVE_PATH))).toBe(true);
+  });
+
+  it.each([
+    ['native', 'owned'],
+    ['native', 'merged'],
+    ['husky', 'owned'],
+    ['husky', 'merged'],
+  ] as const)('revert dry-run leaves a %s hook that is %s, the manifest and the config byte for byte', async (manager, kind) => {
+    const hookFile =
+      manager === 'native' ? path.join(testDir, 'hooks', 'pre-commit') : path.join(testDir, '.husky', 'pre-commit');
+    if (kind === 'merged') {
+      fs.mkdirSync(path.dirname(hookFile), { recursive: true });
+      fs.writeFileSync(hookFile, '#!/bin/sh\necho "team hook ran"\n', { mode: 0o755 });
+      // init refuses a foreign husky hook, so the stanza goes in first; init then finds it installed.
+      expect(new PreCommitHook().install({ cwd: testDir, manager }).success).toBe(true);
+    }
+    expect(await initCommand({ cwd: testDir, manager })).toBe(0);
+    const read = (p: string): string => fs.readFileSync(path.join(testDir, p), 'utf-8');
+    const hookBefore = fs.readFileSync(hookFile, 'utf-8');
+    expect(hookBefore.includes('# --- end vault-guard ---')).toBe(kind === 'merged');
+    const manifestBefore = read(MANIFEST_RELATIVE_PATH);
+    const configBefore = read('.vault-guard.json');
+
+    const result = revertInit({ cwd: testDir, dryRun: true });
+
+    expect(result.ok).toBe(true);
+    expect(result.actions.some(a => a.detail === 'would uninstall hook')).toBe(true);
+    expect(fs.readFileSync(hookFile, 'utf-8')).toBe(hookBefore);
+    expect(read(MANIFEST_RELATIVE_PATH)).toBe(manifestBefore);
+    expect(read('.vault-guard.json')).toBe(configBefore);
+    expect(await initCommand({ cwd: testDir, revert: true, dryRun: true })).toBe(0);
+    expect(fs.readFileSync(hookFile, 'utf-8')).toBe(hookBefore);
+    expect(read(MANIFEST_RELATIVE_PATH)).toBe(manifestBefore);
   });
 
   it('emits JSON manifest in --json mode', async () => {
@@ -241,6 +338,31 @@ describe('vault-guard init', () => {
     expect(code).toBe(2);
     expect(fs.readFileSync(hookPath, 'utf8')).toContain('custom-hook');
     expect(fs.existsSync(path.join(testDir, '.vault-guard.json'))).toBe(false);
+  });
+
+  it('conflicts on a foreign hook whose comment only mentions vault-guard and scan --staged (NB5)', async () => {
+    const hook = new PreCommitHook();
+    const hookPath = hook.getPreCommitHookPath(testDir, 'native');
+    fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+    const text = '#!/bin/sh\n# TODO: also run vault-guard (scan --staged) once the team agrees.\nnpm run lint-staged\n';
+    fs.writeFileSync(hookPath, text, { mode: 0o755 });
+
+    const plan = planInit({ cwd: testDir });
+    expect(plan.conflicts.some(c => c.reason === 'foreign_hook')).toBe(true);
+    expect(await initCommand({ cwd: testDir })).toBe(2);
+    expect(fs.readFileSync(hookPath, 'utf8')).toBe(text);
+  });
+
+  it('does not conflict on a hook that install-hook merged into, or on a hand-wired live invocation', async () => {
+    const hook = new PreCommitHook();
+    const hookPath = hook.getPreCommitHookPath(testDir, 'native');
+    fs.mkdirSync(path.dirname(hookPath), { recursive: true });
+    fs.writeFileSync(hookPath, '#!/bin/sh\nnpm test\nvault-guard scan --staged || exit 1\n', { mode: 0o755 });
+    expect(planInit({ cwd: testDir }).conflicts.some(c => c.reason === 'foreign_hook')).toBe(false);
+
+    fs.writeFileSync(hookPath, '#!/bin/sh\necho team\n', { mode: 0o755 });
+    expect(hook.install({ cwd: testDir, manager: 'native' }).success).toBe(true);
+    expect(planInit({ cwd: testDir }).conflicts.some(c => c.reason === 'foreign_hook')).toBe(false);
   });
 
   it('conflict dry-run still exits 2', async () => {
@@ -354,7 +476,9 @@ describe('vault-guard init', () => {
     // output was added to remove.
     const yaml = githubWorkflowYaml();
     expect(yaml).toContain('id: vault-guard');
-    expect(yaml).toContain("if: always() && steps.vault-guard.outputs.results-file != ''");
+    expect(yaml).toContain(
+      "if: always() && steps.vault-guard.outputs.results-file != '' && steps.vault-guard.outputs.exit-code != '2'",
+    );
     expect(yaml).toContain('sarif_file: ${{ steps.vault-guard.outputs.results-file }}');
 
     // And the uploader is pinned to a commit, not to `v3`. It runs in the
@@ -468,9 +592,11 @@ describe('vault-guard init', () => {
 
     it('bare init reports already installed when .husky/pre-commit already has the vault-guard stanza', () => {
       buildHusky9Layout(testDir);
+      // A complete stanza, the shape install-hook adds. A bare
+      // `vault-guard scan --staged` line is a mention, not an installation.
       fs.writeFileSync(
         path.join(testDir, '.husky', 'pre-commit'),
-        '#!/usr/bin/env sh\nvault-guard scan --staged\n',
+        '#!/usr/bin/env sh\n# --- vault-guard ---\nvault-guard scan --staged || exit 1\n# --- end vault-guard ---\nnpm test\n',
         { mode: 0o755 },
       );
 
@@ -489,6 +615,26 @@ describe('vault-guard init', () => {
       // never relativized), resolved against git's own (symlink-resolved)
       // worktree root for this relative core.hooksPath.
       expect(plan.hook?.path).toBe(path.join(fs.realpathSync(testDir), '.husky', 'pre-commit'));
+    });
+
+    it('bare init does not take a .husky/pre-commit that only runs vault-guard on a plain line for installed', () => {
+      buildHusky9Layout(testDir);
+      fs.writeFileSync(
+        path.join(testDir, '.husky', 'pre-commit'),
+        '#!/usr/bin/env sh\nvault-guard scan --staged\n',
+        { mode: 0o755 },
+      );
+
+      const plan = planInit({
+        cwd: testDir,
+        manager: 'native',
+        skipConfig: true,
+        skipWorkflow: true,
+        skipAgentRules: true,
+      });
+
+      expect(plan.ok).toBe(true);
+      expect(plan.hook?.installed).toBe(false);
     });
 
     it('names .husky/pre-commit as the conflict when a foreign tracked hook already exists there', async () => {
@@ -718,4 +864,48 @@ describe('vault-guard init', () => {
     );
   });
 
+});
+
+/**
+ * Design 2026-10-12, section 13: init never reads or writes a hook through a
+ * link. planInit reads every hook file with the no-follow reader, so a linked
+ * hook file is a `linked_hook` conflict naming the path, nothing is written,
+ * and the link's target is neither read into a decision nor created.
+ */
+describe('vault-guard init and a linked hook file', () => {
+  const itPosix = process.platform === 'win32' ? it.skip : it;
+  const CASES: Array<{ manager: 'husky' | 'lefthook' | 'precommit' | 'native'; rel: string }> = [
+    { manager: 'husky', rel: '.husky/pre-commit' },
+    { manager: 'lefthook', rel: 'lefthook-local.yml' },
+    { manager: 'precommit', rel: '.pre-commit-config.yaml' },
+    { manager: 'native', rel: '.git/hooks/pre-commit' },
+  ];
+
+  for (const { manager, rel } of CASES) {
+    for (const kind of ['dangling', 'outside'] as const) {
+      itPosix(`a ${kind} link at ${rel} is a linked_hook conflict and nothing is written through it`, () => {
+        const parent = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'vg-init-link-')));
+        try {
+          const repo = path.join(parent, 'repo');
+          fs.mkdirSync(repo);
+          git(['init', '-q'], repo);
+          fs.mkdirSync(path.dirname(path.join(repo, rel)), { recursive: true });
+          const target = path.join(parent, 'shell-rc');
+          // A foreign-looking target would otherwise decide the plan through the link.
+          if (kind === 'outside') fs.writeFileSync(target, 'vault-guard scan --staged\n');
+          fs.symlinkSync(target, path.join(repo, rel));
+          const plan = planInit({ cwd: repo, manager });
+          expect(plan.ok).toBe(false);
+          expect(plan.conflicts).toEqual([{ path: rel, reason: 'linked_hook' }]);
+          const result = applyInit(plan, { cwd: repo, manager });
+          expect(result.ok).toBe(false);
+          if (kind === 'outside') expect(fs.readFileSync(target, 'utf8')).toBe('vault-guard scan --staged\n');
+          else expect(fs.existsSync(target)).toBe(false);
+          expect(fs.existsSync(path.join(repo, '.vault-guard.json'))).toBe(false);
+        } finally {
+          fs.rmSync(parent, { recursive: true, force: true });
+        }
+      });
+    }
+  }
 });

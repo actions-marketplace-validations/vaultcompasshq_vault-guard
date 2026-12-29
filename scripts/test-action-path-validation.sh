@@ -202,11 +202,12 @@ assert_version_bad "1.7.00"
 # one.
 #
 # TAG_SCANNER is a SEPARATE constant from MIN_* on purpose, in this file as in
-# action.yml. Same number today, different meanings: MIN_* is flag
-# compatibility, TAG_SCANNER is the tested scanner this tag ships.
+# action.yml. Different numbers today (1.7.0 and 1.15.5), and different
+# meanings: MIN_* is flag compatibility, TAG_SCANNER is the tested scanner this
+# tag ships.
 TAG_SCANNER_MAJOR=1
-TAG_SCANNER_MINOR=8
-TAG_SCANNER_PATCH=0
+TAG_SCANNER_MINOR=15
+TAG_SCANNER_PATCH=5
 
 # Guard: every CONSTANT copied into this file still equals the one in
 # action.yml, and is assigned there exactly once. A copy that drifts asserts the
@@ -311,18 +312,44 @@ assert_pr_version_bad() {
   fi
 }
 
-# Forward, and the scanner the tag ships. `1.10.0` is again the case a textual
-# comparison gets wrong, and here it would refuse the one direction this rule
-# deliberately leaves open.
-assert_pr_version_ok "1.8.0"
-assert_pr_version_ok "1.8.1"
-assert_pr_version_ok "1.10.0"
+# The scanner this tag ships, and anything above it. 1.15.5 is the version
+# this tag accepts; 1.15.6 and 1.16.0 are forward pins on the patch and
+# minor arms.
+assert_pr_version_ok "1.15.5"
+assert_pr_version_ok "1.15.6"
+assert_pr_version_ok "1.16.0"
 assert_pr_version_ok "2.0.0"
 assert_pr_version_ok "10.20.30"
 
 # Backward, and the shapes the first check already refuses. 1.7.0 and 1.7.1
-# clear the flag floor (still 1.7.0) but are now below the tag scanner
-# (1.8.0), so the pull-request gate refuses them.
+# clear the flag floor (still 1.7.0) but are below the tag scanner
+# (1.15.5), so the pull-request gate refuses them, as does 1.8.x, 1.9.x,
+# 1.10.0, 1.11.0, 1.12.0, 1.12.1, 1.13.0, 1.13.1, 1.13.2, 1.13.3, 1.13.4, 1.13.5, 1.13.6, 1.14.0, 1.15.0, 1.15.1, 1.15.2, 1.15.3 and 1.15.4 (the highest
+# scanner below the tag scanner, the patch arm: same major and minor, lower patch; 1.14.0 is the minor arm). `1.9.1` sorts above `1.10.0` as text and must still be refused
+# numerically. The patch arm is also driven against a raised patch below, as it
+# was when the tag scanner's patch was 0 and no version sat below it.
+assert_pr_version_bad "1.13.3"
+assert_pr_version_bad "1.13.4"
+assert_pr_version_bad "1.13.5"
+assert_pr_version_bad "1.13.6"
+assert_pr_version_bad "1.14.0"
+assert_pr_version_bad "1.15.0"
+assert_pr_version_bad "1.15.1"
+assert_pr_version_bad "1.15.2"
+assert_pr_version_bad "1.15.3"
+assert_pr_version_bad "1.15.4"
+assert_pr_version_bad "1.13.2"
+assert_pr_version_bad "1.13.1"
+assert_pr_version_bad "1.13.0"
+assert_pr_version_bad "1.12.1"
+assert_pr_version_bad "1.12.0"
+assert_pr_version_bad "1.11.0"
+assert_pr_version_bad "1.10.0"
+assert_pr_version_bad "1.9.1"
+assert_pr_version_bad "1.9.2"
+assert_pr_version_bad "1.9.0"
+assert_pr_version_bad "1.8.0"
+assert_pr_version_bad "1.8.1"
 assert_pr_version_bad "1.7.0"
 assert_pr_version_bad "1.7.1"
 assert_pr_version_bad "1.6.9"
@@ -345,6 +372,20 @@ if ! version_at_least "1.8.0" 1 8 0; then
 fi
 if ! version_at_least "1.10.0" 1 8 0; then
   printf 'a pull-request pin ahead of the tag scanner was refused; the comparison is textual\n' >&2
+  exit 1
+fi
+
+# The same-minor-lower-patch arm, against a tag scanner whose patch is raised
+# by 2 (written when the shipped patch was 0 and the shipped constants could not
+# reach it).
+if version_at_least "${TAG_SCANNER_MAJOR}.${TAG_SCANNER_MINOR}.$(( TAG_SCANNER_PATCH + 1 ))" \
+  "${TAG_SCANNER_MAJOR}" "${TAG_SCANNER_MINOR}" "$(( TAG_SCANNER_PATCH + 2 ))"; then
+  printf 'a version one patch below a raised tag scanner was accepted on a pull request\n' >&2
+  exit 1
+fi
+if ! version_at_least "${TAG_SCANNER_MAJOR}.${TAG_SCANNER_MINOR}.$(( TAG_SCANNER_PATCH + 2 ))" \
+  "${TAG_SCANNER_MAJOR}" "${TAG_SCANNER_MINOR}" "$(( TAG_SCANNER_PATCH + 2 ))"; then
+  printf 'a raised tag scanner was refused against itself on a pull request\n' >&2
   exit 1
 fi
 
@@ -494,11 +535,18 @@ fi
 # is trusted to render a verdict. Both are checked here as well as in the jest
 # suites because those run against a STUBBED npm: they prove the action asks,
 # and this proves the ask is still written down.
-if grep -nE '^[[:space:]]*npm install' "${ACTION_YML}" | grep -v -- '--ignore-scripts' >/dev/null; then
+# Judged PER LINE, over executable lines only (the comments name npm install to
+# explain the flag), and over every spelling of an install (install, i, add, ci)
+# wherever it sits on the line. The old form matched only a line that BEGAN with
+# the word install, so a second install spelled "npm i -g ..." stayed green.
+if grep -vE '^[[:space:]]*#' "${ACTION_YML}" | grep -E '\bnpm[[:space:]]+(install|i|add|ci)\b' | grep -v -- '--ignore-scripts' >/dev/null; then
   printf 'action.yml has an npm install without --ignore-scripts; the scanner is a control input and this step holds the job token\n' >&2
   exit 1
 fi
-if ! grep -n 'npm audit signatures' "${ACTION_YML}" >/dev/null; then
+# The verification must be a statement of its own, as the drift suite also
+# requires: the bare phrase appears in comments, so a whole-file grep is
+# satisfied by the explanation after the command itself is gone.
+if ! grep -nE '^[[:space:]]*npm audit signatures[[:space:]]*$' "${ACTION_YML}" >/dev/null; then
   printf 'action.yml no longer verifies the provenance of what it installed\n' >&2
   exit 1
 fi

@@ -18,7 +18,7 @@ export const INIT_TEMPLATE_VERSION = '4';
  * separation, and docs/INVARIANTS.md lists every other place either number
  * appears.
  */
-export const ACTION_TAG = 'v1.8.1';
+export const ACTION_TAG = 'v1.15.5';
 
 /**
  * `github/codeql-action/upload-sarif`, pinned to a full commit SHA rather than
@@ -30,8 +30,8 @@ export const ACTION_TAG = 'v1.8.1';
  * applies to the scanner, and the same SHA this repository's own `ci.yml` pins,
  * so there is one value to bump rather than two spellings of it.
  */
-export const UPLOAD_SARIF_SHA = '99df26d4f13ea111d4ec1a7dddef6063f76b97e9';
-export const UPLOAD_SARIF_TAG = 'v4.37.0';
+export const UPLOAD_SARIF_SHA = '819595899d1cfe1cc8699600736abce75d59edb3';
+export const UPLOAD_SARIF_TAG = 'v4.39.6';
 
 export const MANIFEST_RELATIVE_PATH = '.vault-guard/manifest.json';
 
@@ -99,7 +99,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Pull-request mode reads the config and the baseline from the base
           # branch, so the base branch has to exist locally. A shallow clone
@@ -122,8 +122,10 @@ jobs:
         # code scanning -- and guarded on the output being non-empty, because a
         # run that could not scan at all writes no document. Handing that empty
         # file to the uploader fails the job with a SARIF parse error sitting on
-        # top of the real message.
-        if: always() && steps.vault-guard.outputs.results-file != ''
+        # top of the real message. Not on exit 2 either: an incomplete scan's
+        # document covers only the files it scanned, and uploading it would
+        # close alerts in the files it did not.
+        if: always() && steps.vault-guard.outputs.results-file != '' && steps.vault-guard.outputs.exit-code != '2'
         with:
           sarif_file: \${{ steps.vault-guard.outputs.results-file }}
 `;

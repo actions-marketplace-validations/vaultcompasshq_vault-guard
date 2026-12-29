@@ -113,6 +113,109 @@ function main() {
       'exactly on the boundary.',
   );
   lines.push('');
+  // Written by hand from isNonSecretConnectionString and isPlaceholderSecret in
+  // packages/core/src/utils/placeholder.ts; update it when those change.
+  lines.push('## Connection strings that are not reported');
+  lines.push('');
+  lines.push(
+    'The four connection-string rules skip a URL that looks like a sample rather than a deployment. ' +
+      '`packages/core/src/utils/placeholder.ts` holds two marker lists, and they apply to different ' +
+      'parts of the URL:',
+  );
+  lines.push('');
+  lines.push(
+    '- the STANDARD list (`example`, `dummy`, `placeholder`, `changeme`, `redacted`, `your_token`, ' +
+      '`replace_me` and the rest of `STANDARD_MARKERS`) is checked against the WHOLE URL match, so a ' +
+      'marker in the user, password, host, database name, query or fragment skips it. The match is the ' +
+      'URL alone: it ends at the first quote, comma, semicolon or other delimiter after the path, and ' +
+      'it cannot begin before the credential\'s own scheme (its user part cannot hold a slash or a ' +
+      'quote, and its password part cannot begin with `//` or hold a double quote, a backtick or `://`), so neither the ' +
+      'next JSON key or env entry nor a credential-less URL earlier on the line is part of it;',
+  );
+  lines.push(
+    '- the AGGRESSIVE list (`test`, `secret`, `password`, `demo`, `sample`, `fake`, `mock`, `qwerty`, ' +
+      '`your_` and the rest of `AGGRESSIVE_MARKERS`) is checked against the PASSWORD only, as a ' +
+      'substring, case-insensitive. A marker in the user, host or database name does not skip the URL.',
+  );
+  lines.push('');
+  lines.push('A URL is also skipped when:');
+  lines.push('');
+  lines.push(
+    '- its host is local or reserved: `localhost`, `127.0.0.1`, `0.0.0.0`, `::1`, ' +
+      '`host.docker.internal`, a host ending in `.local`, `.localhost`, `.test`, `.example` or ' +
+      '`.invalid`, or a bare host with no dot (a docker-compose service name such as `db`);',
+  );
+  lines.push(
+    '- its password is a known default (`postgres`, `admin`, `root` and the rest of ' +
+      '`PLACEHOLDER_PASSWORDS`), the same as the user name, an all-caps name such as `DBPASS`, one ' +
+      'starting with `$`, `<` or `{`, or eight or more characters drawn from at most two distinct ' +
+      'characters.',
+  );
+  lines.push('');
+  lines.push(
+    'Examples, each on a host that is not local (`db.internal.acme-corp.net`) and with a password ' +
+      'that has none of the above, unless the example says otherwise:',
+  );
+  lines.push('');
+  lines.push(
+    '- `postgres://admin:<password>@db.internal.example.net:5432/prod`: skipped, `example` (standard) ' +
+      'in the host. The same holds for a database named `example_db` on the acme-corp host, a user ' +
+      'named `dummy`, or a database named `prod_your_tokens`.',
+  );
+  lines.push(
+    '- A password such as `Xk9vSecretLmR7wTp4N` or `Xk9vQz2Lm7Test4N` on the acme-corp host: skipped, ' +
+      'because the password contains `secret` or `test` (aggressive).',
+  );
+  lines.push(
+    '- User `testuser` and database `demo` on the acme-corp host, with a password that has no marker: ' +
+      'reported. The aggressive list does not look outside the password.',
+  );
+  lines.push('');
+  lines.push(
+    'This is a known gap, not a design goal: a real URL whose user, host, database name, query or fragment ' +
+      'contains a standard marker, or whose password contains any marker from either list, is not ' +
+      'reported. To see the rules fire while testing, use a non-local host with no marker in it and a ' +
+      'random password with no marker in it.',
+  );
+  lines.push('');
+  // Written by hand from the four connection-string regexes in
+  // packages/core/src/scanners/secret-scanner.ts; update it when they change.
+  lines.push('## Connection strings the rules do not match');
+  lines.push('');
+  lines.push(
+    'These shapes hold a real credential but are not reported by the four connection-string rules. Each is a ' +
+      'false negative the rules accept, not a sample-value skip:',
+  );
+  lines.push('');
+  lines.push(
+    '- a raw double quote or backtick in the password (neither is legal unencoded in a URL; percent-encoded, ' +
+      '`%22` or `%60`, is reported). A single quote in the password is reported;',
+  );
+  lines.push('- a single quote, double quote, backtick or slash in the user part;');
+  lines.push(
+    '- an empty user part (`redis://:password@host:6379`, `postgres://:password@host/db`), the usual shape of a ' +
+      'redis AUTH password with no ACL user;',
+  );
+  lines.push('- a userinfo with no colon, the password alone (`redis://password@host:6379`);');
+  lines.push('- a password that begins with `//`;');
+  lines.push('- an IPv6 host in brackets, such as `@[2001:db8::1]:5432`;');
+  lines.push(
+    '- a JDBC URL whose credential is in the query string (`jdbc:postgresql://host/db?user=app&password=...`); a JDBC ' +
+      'URL with `user:password@` in it is reported;',
+  );
+  lines.push('- a scheme-relative URL with no scheme (`//user:password@host`).');
+  lines.push('');
+  lines.push(
+    'The scheme is matched in any case (`POSTGRES://` and `Postgres://` are reported), and a redis URL is reported ' +
+      'with or without a port.',
+  );
+  lines.push('');
+  lines.push(
+    'A false positive the rules accept: because a password may hold a single quote, a credential-less URL inside a ' +
+      'single-quoted value can be joined to an at sign in a later single-quoted value on the same line and reported ' +
+      "(for example `{'url':'redis://cache:6379','owner':'ops@host'}`).",
+  );
+  lines.push('');
   lines.push('## Patterns');
   lines.push('');
   lines.push('| ID | Severity | Min entropy | Regex flags | Regex source |');
@@ -120,8 +223,12 @@ function main() {
 
   for (const e of entries) {
     const entropy = e.minEntropy !== undefined ? String(e.minEntropy) : '-';
+    // A regex source that itself contains a backtick needs a double-backtick
+    // code span, padded with spaces, or the table cell renders broken.
+    const source = escapeMdCell(e.regexSource);
+    const sourceCell = source.includes('`') ? `\`\` ${source} \`\`` : `\`${source}\``;
     lines.push(
-      `| \`${escapeMdCell(e.id)}\` | ${escapeMdCell(e.severity)} | ${escapeMdCell(entropy)} | \`${escapeMdCell(e.regexFlags || '')}\` | \`${escapeMdCell(e.regexSource)}\` |`,
+      `| \`${escapeMdCell(e.id)}\` | ${escapeMdCell(e.severity)} | ${escapeMdCell(entropy)} | \`${escapeMdCell(e.regexFlags || '')}\` | ${sourceCell} |`,
     );
   }
   lines.push('');

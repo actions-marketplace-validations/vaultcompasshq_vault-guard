@@ -42,14 +42,17 @@
  *    can be told apart from a broken ref.
  */
 
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
 import { ConfigError } from './errors';
 import { listConfigSearchDirs, parseConfigText, type VaultGuardConfig } from './config';
-import { BASELINE_FILENAME, parseBaselineText } from './baseline';
+import { BASELINE_FILENAME, parseBaselineText, type BaselineEntry } from './baseline';
+import { DEFAULT_ENTROPY_THRESHOLD } from './utils/entropy';
 import { DEFAULT_FAIL_ON, isFailOnThreshold, type FailOnThreshold } from './utils/fail-on';
+import { fileSetGitEnv } from './utils/git-env';
+import { climbsOut } from './utils/dot-dot';
 
 /**
  * Repository config that must never decide what vault-guard reads, prepended
@@ -78,19 +81,39 @@ export const CONFIG_PROPOSAL_LINE = 'config changed in this pull request';
 /** The one line a report prints when the head proposes a different baseline. */
 export const BASELINE_PROPOSAL_LINE = 'baseline changed in this pull request';
 
+/** The proposal line for any `.gitattributes` change between the base ref and HEAD. */
+export const ATTRIBUTES_PROPOSAL_LINE = '.gitattributes changed in this pull request';
+
+/** The grey line text output prints after the first attributes proposal. */
+export const ATTRIBUTES_NOTE_LINE =
+  'Committed content is read from git, so attribute changes do not alter what this run scanned.';
+
 /** The head carries a config the base ref does not. The run uses its defaults. */
 export const CONFIG_ADDED_LINE = 'config added in this pull request';
 
 /** The head carries a baseline the base ref does not. Nothing is suppressed. */
 export const BASELINE_ADDED_LINE = 'baseline added in this pull request';
 
+/**
+ * Prefix of the proposal line naming every OTHER config or baseline file the
+ * head added, removed, modified or retyped: a `.vault-guard.local.json` the
+ * committed config shadows, a nested config or baseline off this run's search
+ * walk. None of them decides this run, but each decides some plain run (a scan
+ * from another directory, a developer's hook, a later pull request that
+ * deletes the file shadowing it), so a reviewer has to see that it appeared.
+ */
+export const OTHER_CONTROL_FILES_LINE = 'other control files changed in this pull request';
+
 function runGit(cwd: string, args: string[]): string | null {
   try {
+    // A clean git environment: a pull-request run judges a real checkout,
+    // never a repository reached through GIT_DIR (design 2026-10-12, 6).
     return execFileSync('git', [...FORCED_GIT_CONFIG, ...args], {
       cwd,
+      env: fileSetGitEnv(),
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      maxBuffer: 64 * 1024 * 1024,
+      maxBuffer: HEAD_TREE_LISTING_MAX_BYTES,
     });
   } catch {
     return null;
@@ -120,6 +143,26 @@ function canonicalDir(dir: string): string {
 }
 
 /**
+ * A directory as an error message names it: relative to the current directory
+ * with forward slashes, `"."` for the current directory itself, and absolute
+ * only when no relative spelling exists (another drive on Windows). A message
+ * that says which checkout was consulted should not also publish the home
+ * directory and user name the absolute path would carry.
+ */
+export function directoryLabel(dir: string): string {
+  const base = canonicalDir(process.cwd());
+  const rel = path.relative(base, canonicalDir(dir));
+  if (path.isAbsolute(rel)) return `"${dir.split(path.sep).join('/')}"`;
+  if (rel === '') return '"." (the current directory)';
+  return `"${rel.split(path.sep).join('/')}"`;
+}
+
+/** The sentence fragment naming the repository a refusal consulted. */
+export function repositoryLabel(repoRoot: string): string {
+  return `the repository at ${directoryLabel(repoRoot)}`;
+}
+
+/**
  * The worktree root, which every path in this module is expressed relative to.
  *
  * Running git at the root and passing root-relative paths keeps `..` out of
@@ -133,7 +176,7 @@ function repoRootOf(startDir: string, ref: string): string {
   if (!root) {
     throw new TrustBaseError(
       `vault-guard: cannot read control inputs from base ref "${ref}": ` +
-        `${startDir} is not inside a git worktree, so there is no base ref to ` +
+        `${directoryLabel(startDir)} is not inside a git worktree, so there is no base ref to ` +
         'read from. Pull-request mode needs a git checkout. Nothing was scanned.',
     );
   }
@@ -198,7 +241,8 @@ export function assertTrustBaseResolvable(repoRoot: string, ref: string): void {
   if (base === null) {
     throw new TrustBaseError(
       `vault-guard: cannot read control inputs from base ref "${ref}": it does ` +
-        'not resolve to a commit in this repository. Nothing was scanned. In CI, ' +
+        `not resolve to a commit in ${repositoryLabel(repoRoot)}, the checkout this ` +
+        'run consulted. Nothing was scanned. In CI, ' +
         'fetch the base branch (actions/checkout with fetch-depth: 0) before ' +
         'running the gate.',
     );
@@ -211,7 +255,7 @@ export function assertTrustBaseResolvable(repoRoot: string, ref: string): void {
     // this is could-not-run, not a quiet downgrade to trusting the head.
     throw new TrustBaseError(
       `vault-guard: cannot resolve HEAD to compare against base ref "${ref}": ` +
-        'this is not a git repository with any commits. Pull-request mode needs ' +
+        `${repositoryLabel(repoRoot)} has no commit at HEAD. Pull-request mode needs ` +
         'both a base commit and a head commit. Nothing was scanned.',
     );
   }
@@ -360,7 +404,7 @@ function searchDirsRelativeToRoot(startDir: string, repoRoot: string): string[] 
   const out: string[] = [];
   for (const dir of listConfigSearchDirs(canonicalDir(startDir))) {
     const rel = path.relative(repoRoot, canonicalDir(dir)).split(path.sep).join('/');
-    if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    if (climbsOut(rel) || path.isAbsolute(rel)) continue;
     out.push(rel === '' ? '.' : rel);
   }
   return out;
@@ -437,12 +481,38 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((x): x is string => typeof x === 'string') : [];
 }
 
+/**
+ * The ignore entries, each tagged with the list it sits in, so an entry moved
+ * from `patterns` to `paths` counts as added there: the two lists match
+ * different things, and a move is a change in what is muted.
+ */
 function ignoreEntries(config: Record<string, unknown> | null): string[] {
   if (config === null) return [];
   const ignore = config.ignore;
   if (ignore === null || typeof ignore !== 'object' || Array.isArray(ignore)) return [];
   const o = ignore as Record<string, unknown>;
-  return [...stringList(o.paths), ...stringList(o.patterns)];
+  return [
+    ...stringList(o.paths).map(p => `paths\0${p}`),
+    ...stringList(o.patterns).map(p => `patterns\0${p}`),
+  ];
+}
+
+/** The top-level keys a valid config may carry, in the order the summary names them. */
+const KNOWN_CONFIG_KEYS: readonly string[] = [
+  'ignore',
+  'fail_on',
+  'severity_overrides',
+  'extra_patterns',
+  'entropy_threshold',
+  'extra_patterns_unsafe',
+];
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+}
+
+function plural(n: number, one: string, many: string): string {
+  return `${n} ${n === 1 ? one : many}`;
 }
 
 const FAIL_ON_STRICTNESS: Record<FailOnThreshold, number> = {
@@ -458,66 +528,177 @@ function failOnOf(config: Record<string, unknown> | null): FailOnThreshold {
   return isFailOnThreshold(v) ? v : DEFAULT_FAIL_ON;
 }
 
-function countAddedKeys(base: unknown, head: unknown): number {
-  const b = base !== null && typeof base === 'object' && !Array.isArray(base)
-    ? (base as Record<string, unknown>)
-    : {};
-  const h = head !== null && typeof head === 'object' && !Array.isArray(head)
-    ? (head as Record<string, unknown>)
-    : {};
-  let n = 0;
+/** Severity order for overrides; `off` mutes the rule, so it is the lowest. */
+const OVERRIDE_RANK: Record<string, number> = { off: 0, low: 1, medium: 2, high: 3, critical: 4 };
+
+/**
+ * How the head's severity overrides differ from the base's, per rule id: an
+ * override added or removed, an existing one moved down (toward `off`, a
+ * loosening) or up, or changed to something that is not a severity at all.
+ */
+function overrideChanges(
+  base: unknown,
+  head: unknown,
+): { added: number; removed: number; lowered: number; raised: number; changed: number } {
+  const asRecord = (v: unknown): Record<string, unknown> =>
+    v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  const b = asRecord(base);
+  const h = asRecord(head);
+  const own = (o: Record<string, unknown>, k: string): boolean =>
+    Object.prototype.hasOwnProperty.call(o, k);
+  const out = { added: 0, removed: 0, lowered: 0, raised: 0, changed: 0 };
   for (const [key, value] of Object.entries(h)) {
-    if (!(key in b) || b[key] !== value) n++;
+    if (!own(b, key)) {
+      out.added++;
+      continue;
+    }
+    if (b[key] === value) continue;
+    const from = typeof b[key] === 'string' && own(OVERRIDE_RANK, b[key] as string) ? OVERRIDE_RANK[b[key] as string] : null;
+    const to = typeof value === 'string' && own(OVERRIDE_RANK, value) ? OVERRIDE_RANK[value] : null;
+    if (from === null || to === null) out.changed++;
+    else if (to < from) out.lowered++;
+    else out.raised++;
   }
-  return n;
+  for (const key of Object.keys(b)) if (!own(h, key)) out.removed++;
+  return out;
+}
+
+/**
+ * What changed in one top-level config key, as summary phrases. Never empty
+ * for a key whose value differs: when no specific phrase fits, the key is
+ * named as changed. Values are printed only where they are numbers.
+ */
+function keyChangePhrases(
+  key: string,
+  base: Record<string, unknown> | null,
+  head: Record<string, unknown>,
+): string[] {
+  const out: string[] = [];
+  switch (key) {
+    case 'ignore': {
+      const b = new Set(ignoreEntries(base));
+      const h = new Set(ignoreEntries(head));
+      const added = [...h].filter(p => !b.has(p)).length;
+      const removed = [...b].filter(p => !h.has(p)).length;
+      if (added > 0) out.push(`${plural(added, 'pattern', 'patterns')} added to ignore`);
+      if (removed > 0) out.push(`${plural(removed, 'pattern', 'patterns')} removed from ignore`);
+      break;
+    }
+    case 'fail_on': {
+      const b = FAIL_ON_STRICTNESS[failOnOf(base)];
+      const h = FAIL_ON_STRICTNESS[failOnOf(head)];
+      if (h < b) out.push('fail_on lowered');
+      else if (h > b) out.push('fail_on raised');
+      break;
+    }
+    case 'severity_overrides': {
+      const c = overrideChanges(base?.severity_overrides, head.severity_overrides);
+      const say = (n: number, verb: string): void => {
+        if (n > 0) out.push(`${plural(n, 'severity override', 'severity overrides')} ${verb}`);
+      };
+      say(c.added, 'added');
+      say(c.lowered, 'lowered');
+      say(c.raised, 'raised');
+      say(c.changed, 'changed');
+      say(c.removed, 'removed');
+      break;
+    }
+    case 'extra_patterns': {
+      const b = Array.isArray(base?.extra_patterns) ? base.extra_patterns.length : 0;
+      const h = Array.isArray(head.extra_patterns) ? head.extra_patterns.length : 0;
+      if (h > b) out.push(`${plural(h - b, 'extra pattern', 'extra patterns')} added`);
+      else if (h < b) out.push(`${plural(b - h, 'extra pattern', 'extra patterns')} removed`);
+      break;
+    }
+    case 'entropy_threshold': {
+      const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+      const num = (v: unknown): number => (isNum(v) ? v : DEFAULT_ENTROPY_THRESHOLD);
+      const b = num(base?.entropy_threshold);
+      const raw = head.entropy_threshold;
+      if (raw !== undefined && raw !== null && !isNum(raw)) {
+        // An invalid head value is not a move to the default: say what it is.
+        out.push(`entropy_threshold changed (not a number at the head; the base rules use ${b})`);
+        break;
+      }
+      const h = num(raw);
+      if (h > b) out.push(`entropy_threshold raised from ${b} to ${h}`);
+      else if (h < b) out.push(`entropy_threshold lowered from ${b} to ${h}`);
+      break;
+    }
+    case 'extra_patterns_unsafe': {
+      const b = base?.extra_patterns_unsafe === true;
+      const h = head.extra_patterns_unsafe === true;
+      if (h && !b) out.push('extra_patterns_unsafe turned on');
+      else if (b && !h) out.push('extra_patterns_unsafe turned off');
+      break;
+    }
+  }
+  if (out.length === 0) out.push(`${key} changed`);
+  return out;
 }
 
 /**
  * A short parenthetical for the config proposal line, or the empty string.
  *
- * Deliberately cheap and deliberately incomplete. It answers "what did this
- * pull request try to loosen" for the four levers that actually mute the
- * scanner, and says nothing at all when it cannot answer, rather than
- * manufacturing a summary that a reviewer would then trust as exhaustive. The
- * full diff is one `git diff` away and is the authority.
+ * Complete at the level of the top-level key: every key whose value differs
+ * between the base and the head is named, with a count or a direction where
+ * one is cheap to give, and as "changed" where it is not (audit 2026-10-27
+ * NB2: the summary used to name four levers, so a raised entropy_threshold
+ * printed a line a reviewer would read as the whole story). An unrecognised
+ * key is counted, never echoed, because its name is head-controlled text.
+ * The phrases are a reading aid; the full diff is one `git diff` away and is
+ * the authority.
  */
-function summariseConfigChange(baseText: string | null, headText: string | null): string {
+function summariseConfigChange(
+  baseText: string | null,
+  headText: string | null,
+  basePath: string | null,
+  headPath: string | null,
+): string {
+  const parts: string[] = [];
+  if (basePath !== null && headPath !== null && basePath !== headPath) {
+    parts.push(
+      `read from ${printablePath(headPath)} at the head instead of ${printablePath(basePath)}`,
+    );
+  }
+
   const base = asObject(baseText);
   const head = asObject(headText);
-  if (head === null) return '';
-
-  const parts: string[] = [];
-
-  const baseIgnores = new Set(ignoreEntries(base));
-  const addedIgnores = ignoreEntries(head).filter(p => !baseIgnores.has(p)).length;
-  if (addedIgnores > 0) {
-    parts.push(`${addedIgnores} pattern${addedIgnores === 1 ? '' : 's'} added to ignore`);
+  if (head === null) {
+    if (headText !== null) parts.push('not a JSON object at the head, so nothing more could be summarised');
+    return parts.length === 0 ? '' : ` (${parts.join(', ')})`;
   }
 
-  if (FAIL_ON_STRICTNESS[failOnOf(head)] < FAIL_ON_STRICTNESS[failOnOf(base)]) {
-    parts.push('fail_on lowered');
+  for (const key of KNOWN_CONFIG_KEYS) {
+    if (!sameJson(base?.[key], head[key])) parts.push(...keyChangePhrases(key, base, head));
   }
 
-  const overrides = countAddedKeys(base?.severity_overrides, head.severity_overrides);
-  if (overrides > 0) {
-    parts.push(`${overrides} severity override${overrides === 1 ? '' : 's'} added`);
-  }
-
-  const baseExtra = Array.isArray(base?.extra_patterns) ? base.extra_patterns.length : 0;
-  const headExtra = Array.isArray(head.extra_patterns) ? head.extra_patterns.length : 0;
-  if (headExtra > baseExtra) {
-    const n = headExtra - baseExtra;
-    parts.push(`${n} extra pattern${n === 1 ? '' : 's'} added`);
+  const unknown = new Set(
+    [...Object.keys(base ?? {}), ...Object.keys(head)].filter(k => !KNOWN_CONFIG_KEYS.includes(k)),
+  );
+  const unknownChanged = [...unknown].filter(k => !sameJson(base?.[k], head[k])).length;
+  if (unknownChanged > 0) {
+    parts.push(`${plural(unknownChanged, 'unrecognised top-level key', 'unrecognised top-level keys')} changed`);
   }
 
   return parts.length === 0 ? '' : ` (${parts.join(', ')})`;
 }
 
-/** The same, for the baseline: how many fingerprints the head added or dropped. */
+/**
+ * The same, for the baseline: how many keys the head added or dropped. When
+ * either side carries an `entries` list the entries are what is counted,
+ * since that is what a 1.10 reader matches on; otherwise the positional
+ * fingerprints.
+ */
 function summariseBaselineChange(baseText: string | null, headText: string | null): string {
   if (headText === null) return '';
-  const base = parseBaselineText(baseText ?? '{}').fingerprints;
-  const head = parseBaselineText(headText).fingerprints;
+  const baseDoc = parseBaselineText(baseText ?? '{}');
+  const headDoc = parseBaselineText(headText);
+  const useEntries = baseDoc.entries !== null || headDoc.entries !== null;
+  const keys = (d: typeof baseDoc): Set<string> =>
+    useEntries ? new Set((d.entries ?? []).map(e => e.fingerprint)) : d.fingerprints;
+  const base = keys(baseDoc);
+  const head = keys(headDoc);
   let added = 0;
   for (const fp of head) if (!base.has(fp)) added++;
   let removed = 0;
@@ -539,6 +720,12 @@ export interface TrustedControls {
   configPath: string | null;
   /** The base ref's baseline fingerprints. Empty when the base carries none. */
   baseline: Set<string>;
+  /**
+   * The base ref's baseline `entries` list, or null when it has none (then
+   * `baseline` is matched positionally). The reader must be handed this, not
+   * only the positional set: a 1.10 baseline is matched on its entries alone.
+   */
+  baselineEntries: BaselineEntry[] | null;
   /** Worktree-root-relative path the base baseline came from, or null. */
   baselinePath: string | null;
   /** Set when the BASE baseline exists but does not parse. Reported, not fatal. */
@@ -559,6 +746,137 @@ export interface TrustedControls {
    * head added cannot remove a committed file from it.
    */
   headTreeFiles: string[];
+  /** The HEAD tree blob of each file in {@link headTreeFiles}: what the run reads. */
+  headBlobs: Map<string, string>;
+  /** True when any `.gitattributes`, at any depth, differs between the base ref and HEAD. */
+  attributesChanged: boolean;
+  /** Those paths, sorted, root-relative. */
+  attributesPaths: string[];
+}
+
+/**
+ * Characters JSON.stringify leaves raw that still change how a line reads:
+ * C1 controls, and the bidi marks, embeddings, overrides and isolates that
+ * can make a path display in a different order from its bytes.
+ */
+const INVISIBLE_LAYOUT = /[\u0080-\u009f؜‎‏‪-‮⁦-⁩]/g;
+
+/**
+ * A path for a proposal line: JSON-escaped when it holds a C0 or C1 control
+ * character, DEL or a bidi control, with the ones JSON.stringify would leave
+ * raw written as \u escapes. The path is head-controlled text.
+ */
+function printablePath(p: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (!/[\u0000-\u001f\u007f]/.test(p) && !new RegExp(INVISIBLE_LAYOUT.source).test(p)) return p;
+  return JSON.stringify(p).replace(
+    INVISIBLE_LAYOUT,
+    c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
+/**
+ * Every `.gitattributes` the head added, removed, modified or retyped against
+ * the base commit (design 2026-10-12, section 3). `**` matches zero or more
+ * directories, so the root file is included; `icase` errs toward reporting a
+ * `.GitAttributes` a case-insensitive checkout would honour. Throws
+ * {@link TrustBaseError} when git fails: a run that cannot tell is could-not-run.
+ */
+function attributesChanges(
+  repoRoot: string,
+  ref: string,
+): Array<{ path: string; newMode: string; status: string }> {
+  return changedPathsAgainstBase(repoRoot, ref, ['.gitattributes'], '.gitattributes');
+}
+
+/**
+ * Every config or baseline file, at any depth, the head added, removed,
+ * modified or retyped against the base commit. The same diff, the same `icase`
+ * and the same fail-closed handling as {@link attributesChanges}: a
+ * `.Vault-Guard.json` is what a case-insensitive checkout would read.
+ */
+function controlFileChanges(
+  repoRoot: string,
+  ref: string,
+): Array<{ path: string; newMode: string; status: string }> {
+  return changedPathsAgainstBase(
+    repoRoot,
+    ref,
+    [...CONFIG_FILENAMES, BASELINE_FILENAME],
+    'the vault-guard config and baseline files',
+  );
+}
+
+function changedPathsAgainstBase(
+  repoRoot: string,
+  ref: string,
+  basenames: readonly string[],
+  what: string,
+): Array<{ path: string; newMode: string; status: string }> {
+  const base = resolve(repoRoot, ref, 'commit');
+  const argv = [
+    '-c', 'core.quotePath=false',
+    'diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames',
+    base ?? ref, 'HEAD', '--', ...basenames.map(name => `:(glob,icase)**/${name}`),
+  ];
+  const r = spawnSync('git', argv, {
+    cwd: repoRoot,
+    env: fileSetGitEnv(),
+    encoding: 'utf-8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: HEAD_TREE_LISTING_MAX_BYTES,
+  });
+  if (r.error !== undefined || r.status !== 0) {
+    const stderr = typeof r.stderr === 'string' ? r.stderr.trim() : '';
+    throw new TrustBaseError(
+      `vault-guard: could not compare ${what} between base ref "${ref}" and HEAD: ` +
+        `${stderr.length > 0 ? stderr : String(r.error ?? `git exited with status ${String(r.status)}`)}. ` +
+        'Nothing was scanned.',
+    );
+  }
+  const parts = r.stdout.split('\0');
+  const out: Array<{ path: string; newMode: string; status: string }> = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const meta = parts[i];
+    if (!meta.startsWith(':')) break;
+    const fields = meta.slice(1).split(' ');
+    out.push({ path: parts[i + 1], newMode: fields[1] ?? '', status: fields[4] ?? '' });
+  }
+  return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+}
+
+/**
+ * The proposal line for control files the config and baseline lines do not
+ * already describe, or none. A path the run compared as its config or its
+ * baseline, on either side, has its own line and is left out here.
+ */
+function otherControlFilesProposals(
+  changes: Array<{ path: string }>,
+  described: ReadonlySet<string>,
+): string[] {
+  const rest = changes.filter(c => !described.has(c.path));
+  if (rest.length === 0) return [];
+  const names = rest.slice(0, 3).map(c => printablePath(c.path));
+  const more = rest.length > 3 ? `, and ${rest.length - 3} more` : '';
+  return [
+    `${OTHER_CONTROL_FILES_LINE} (${plural(rest.length, 'file', 'files')}: ${names.join(', ')}${more})`,
+  ];
+}
+
+/** The proposal lines for the attributes changes, or none. */
+function attributesProposals(changes: Array<{ path: string; newMode: string }>): string[] {
+  if (changes.length === 0) return [];
+  const names = changes.slice(0, 3).map(c => printablePath(c.path));
+  const more = changes.length > 3 ? `, and ${changes.length - 3} more` : '';
+  const lines = [
+    `${ATTRIBUTES_PROPOSAL_LINE} (${changes.length} file${changes.length === 1 ? '' : 's'}: ${names.join(', ')}${more})`,
+  ];
+  for (const c of changes) {
+    if (c.newMode === '000000' || isRegularFileMode(c.newMode)) continue;
+    const input = `.gitattributes at ${printablePath(c.path)}`;
+    lines.push(shapeProposal(input, c.newMode === '120000' ? 'symlink' : 'not-a-file'));
+  }
+  return lines;
 }
 
 /**
@@ -585,16 +903,66 @@ export interface TrustedControls {
  * exist. Each record is `<mode> SP <type> SP <object> TAB <path>`.
  */
 export function listHeadTreeFiles(repoRoot: string): string[] {
-  const out = runGit(repoRoot, ['ls-tree', '-r', '-z', 'HEAD']);
-  if (out === null) return [];
-  const files: string[] = [];
-  for (const record of out.split('\0')) {
+  return [...listHeadTreeBlobs(repoRoot).keys()];
+}
+
+/** The `maxBuffer` of the HEAD tree listing, the same 512 MiB the plain file set allows. */
+export const HEAD_TREE_LISTING_MAX_BYTES = 512 * 1024 * 1024;
+
+/**
+ * {@link listHeadTreeFiles} with each file's blob object id, which is what a
+ * pull-request run reads its content from (design 2026-10-12, 2.3).
+ *
+ * Throws {@link TrustBaseError} when `ls-tree` fails, including output over
+ * its buffer. It used to return `[]`, and only the zero-files backstop turned
+ * that into exit 2, and only when no other target scanned a file.
+ *
+ * `options.maxBytes` is internal: production always uses
+ * {@link HEAD_TREE_LISTING_MAX_BYTES}; the tests pass a small limit so the
+ * overflow case does not need half a gigabyte of listing.
+ */
+export function listHeadTreeBlobs(
+  repoRoot: string,
+  options: { maxBytes?: number } = {},
+): Map<string, string> {
+  const maxBytes = options.maxBytes ?? HEAD_TREE_LISTING_MAX_BYTES;
+  // Read as bytes and parsed record by record: a listing near the buffer
+  // limit is longer than the longest string the engine can build, so the
+  // whole output is never turned into one string.
+  const r = spawnSync('git', [...FORCED_GIT_CONFIG, 'ls-tree', '-r', '-z', 'HEAD'], {
+    cwd: repoRoot,
+    env: fileSetGitEnv(),
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: maxBytes,
+  });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === 'ENOBUFS') {
+    const limit = maxBytes >= 1024 * 1024 ? `${Math.round(maxBytes / 1024 / 1024)} MiB` : `${maxBytes} bytes`;
+    throw new TrustBaseError(
+      'vault-guard: the HEAD tree listing (git ls-tree -r HEAD) was too large to read: it ' +
+        `is over ${limit}. Nothing was scanned.`,
+    );
+  }
+  if (r.error !== undefined || r.status !== 0) {
+    const stderr = Buffer.isBuffer(r.stderr) ? r.stderr.toString('utf-8').trim() : '';
+    throw new TrustBaseError(
+      `vault-guard: could not list the HEAD tree (git ls-tree -r HEAD): ` +
+        `${stderr.length > 0 ? stderr : String(r.error ?? `git exited with status ${String(r.status)}`)}. ` +
+        'Nothing was scanned.',
+    );
+  }
+  const out = r.stdout;
+  const files = new Map<string, string>();
+  for (let start = 0; start < out.length; ) {
+    let end = out.indexOf(0, start);
+    if (end === -1) end = out.length;
+    const record = out.toString('utf-8', start, end);
+    start = end + 1;
     if (!record) continue;
     const tab = record.indexOf('\t');
     if (tab === -1) continue;
-    const [mode, type] = record.slice(0, tab).split(' ');
+    const [mode, type, oid] = record.slice(0, tab).split(' ');
     if (type !== 'blob' || !isRegularFileMode(mode)) continue;
-    files.push(path.resolve(repoRoot, record.slice(tab + 1)));
+    files.set(path.resolve(repoRoot, record.slice(tab + 1)), oid);
   }
   return files;
 }
@@ -613,6 +981,7 @@ export function listHeadTreeFiles(repoRoot: string): string[] {
 export function loadTrustedControls(startDir: string, ref: string): TrustedControls {
   const repoRoot = repoRootOf(startDir, ref);
   assertTrustBaseResolvable(repoRoot, ref);
+  const attributes = attributesChanges(repoRoot, ref);
 
   const searchDirs = searchDirsRelativeToRoot(startDir, repoRoot);
 
@@ -627,8 +996,10 @@ export function loadTrustedControls(startDir: string, ref: string): TrustedContr
   const config =
     baseConfig === null ? {} : parseConfigText(baseConfig.text, `${ref}:${baseConfig.path}`);
 
-  const baselineRead =
-    baseBaseline === null ? { fingerprints: new Set<string>() } : parseBaselineText(baseBaseline.text);
+  const baselineRead: { fingerprints: Set<string>; entries: BaselineEntry[] | null; parseError?: string } =
+    baseBaseline === null
+      ? { fingerprints: new Set<string>(), entries: null }
+      : parseBaselineText(baseBaseline.text);
 
   const configShapeChange = shapeChange(baseConfig, headConfig);
   const baselineShapeChange = shapeChange(baseBaseline, headBaseline);
@@ -653,7 +1024,12 @@ export function loadTrustedControls(startDir: string, ref: string): TrustedContr
       baseConfig === null && headConfig !== null
         ? CONFIG_ADDED_LINE
         : CONFIG_PROPOSAL_LINE +
-            summariseConfigChange(baseConfig?.text ?? null, headConfig?.text ?? null),
+            summariseConfigChange(
+              baseConfig?.text ?? null,
+              headConfig?.text ?? null,
+              baseConfig?.path ?? null,
+              headConfig?.path ?? null,
+            ),
     );
   }
   if (configShapeChange !== null) proposals.push(shapeProposal('config', configShapeChange));
@@ -666,13 +1042,22 @@ export function loadTrustedControls(startDir: string, ref: string): TrustedContr
     );
   }
   if (baselineShapeChange !== null) proposals.push(shapeProposal('baseline', baselineShapeChange));
+  const described = new Set(
+    [baseConfig, headConfig, baseBaseline, headBaseline]
+      .filter((f): f is ControlFile => f !== null)
+      .map(f => f.path),
+  );
+  proposals.push(...otherControlFilesProposals(controlFileChanges(repoRoot, ref), described));
+  proposals.push(...attributesProposals(attributes));
 
+  const headBlobs = listHeadTreeBlobs(repoRoot);
   return {
     ref,
     repoRoot,
     config,
     configPath: baseConfig?.path ?? null,
     baseline: baselineRead.fingerprints,
+    baselineEntries: baselineRead.entries,
     baselinePath: baseBaseline?.path ?? null,
     baselineParseError: baselineRead.parseError ?? null,
     configChanged,
@@ -680,7 +1065,10 @@ export function loadTrustedControls(startDir: string, ref: string): TrustedContr
     configShapeChange,
     baselineShapeChange,
     proposals,
-    headTreeFiles: listHeadTreeFiles(repoRoot),
+    headTreeFiles: [...headBlobs.keys()],
+    headBlobs,
+    attributesChanged: attributes.length > 0,
+    attributesPaths: attributes.map(a => a.path),
   };
 }
 

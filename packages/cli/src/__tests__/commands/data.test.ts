@@ -44,7 +44,7 @@ describe('vault-guard data status', () => {
       seed.recordUsage({
         provider: 'anthropic',
         model: 'claude-test',
-        cwd: '/home/leaktest/sensitive-dir',
+        cwd: '/srv/leaktest/sensitive-dir',
         inputTokens: 10,
         outputTokens: 5,
       });
@@ -227,11 +227,11 @@ describe('vault-guard data export', () => {
       seed.recordUsage({
         provider: 'anthropic',
         model: 'm',
-        cwd: '/home/x/proj',
+        cwd: '/srv/x/proj',
         inputTokens: 1,
         outputTokens: 1,
       });
-      seed.recordSession({ eventType: 'apply', cwd: '/home/x/proj' });
+      seed.recordSession({ eventType: 'apply', cwd: '/srv/x/proj' });
       seed.close();
 
       const exit = await dataExportCommand({ output: outPath, dbPath });
